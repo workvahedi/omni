@@ -1,0 +1,730 @@
+diff --git a/open-sse/utils/earlyStreamKeepalive.ts b/open-sse/utils/earlyStreamKeepalive.ts
+index a18c1955..cc4b8894 100644
+--- a/open-sse/utils/earlyStreamKeepalive.ts
++++ b/open-sse/utils/earlyStreamKeepalive.ts
+@@ -1,3 +1,4 @@
++import { readOverloadRetryHeaders } from "./overloadRetryHeaders.ts";
+ /**
+  * @file earlyStreamKeepalive.ts
+  * @description Early SSE keepalive wrapper so short idle-read clients stay connected
+@@ -142,7 +143,11 @@ function readRetryAfterSeconds(headers: Headers): number | null {
+  */
+ function buildResponsesErrorDataLine(
+   text: string,
+-  meta: { status: number; retryAfterSeconds: number | null }
++  meta: {
++    status: number;
++    retryAfterSeconds: number | null;
++    headers: Headers;
++  }
+ ): string {
+   const trimmed = text.trim();
+   let parsed: Record<string, unknown> | null = null;
+@@ -171,10 +176,19 @@ function buildResponsesErrorDataLine(
+   // carry them in-band so clients can still tell permanent from transient failures.
+   // `error_type` (not `type`): top-level `type` is the Responses event discriminator.
+   const errorType = typeof errorObj?.type === "string" && errorObj.type ? errorObj.type : null;
++  const isOverload = code === "server_is_overloaded";
++  const retryHeaders = isOverload
++    ? readOverloadRetryHeaders(
++        errorObj?.headers,
++        parsed?.headers,
++        Object.fromEntries(meta.headers.entries())
++      )
++    : undefined;
++
+   const statusFields = {
+     status_code: meta.status,
+     ...(errorType ? { error_type: errorType } : {}),
+-    ...(meta.retryAfterSeconds !== null ? { retry_after_seconds: meta.retryAfterSeconds } : {}),
++    ...(meta.retryAfterSeconds !== null && (!isOverload || retryHeaders) ? { retry_after_seconds: meta.retryAfterSeconds } : {}),
+   };
+   const extras =
+     parsed && typeof parsed.diagnostics === "object" && parsed.diagnostics !== null
+@@ -213,6 +227,7 @@ function buildResponsesErrorDataLine(
+     error: {
+       type: errorType || "stream_error",
+       code: code || errorType || "stream_error",
++      ...(retryHeaders ? { headers: retryHeaders } : {}),
+       message,
+       param,
+     },
+@@ -756,6 +771,7 @@ export async function withEarlyStreamKeepalive(
+                 ? buildResponsesErrorDataLine(text, {
+                     status: response.status,
+                     retryAfterSeconds: readRetryAfterSeconds(response.headers),
++                    headers: response.headers,
+                   })
+                 : text.trim() ||
+                   JSON.stringify({ error: { message: "stream_error", type: "stream_error" } });
+diff --git a/open-sse/utils/errorSanitization.ts b/open-sse/utils/errorSanitization.ts
+index 06f1f73e..97ae9c1c 100644
+--- a/open-sse/utils/errorSanitization.ts
++++ b/open-sse/utils/errorSanitization.ts
+@@ -784,6 +784,7 @@ const SAFE_UPSTREAM_ERROR_IDENTIFIERS = new Set([
+   "rate_limit_error",
+   "rate_limit_exceeded",
+   "server_error",
++  "server_is_overloaded",
+   "upstream_error",
+   "upstream_timeout",
+ ]);
+diff --git a/open-sse/utils/overloadRetryHeaders.ts b/open-sse/utils/overloadRetryHeaders.ts
+new file mode 100644
+index 00000000..1a755f0f
+--- /dev/null
++++ b/open-sse/utils/overloadRetryHeaders.ts
+@@ -0,0 +1,37 @@
++function asRecord(value: unknown): Record<string, unknown> {
++  return value && typeof value === "object" && !Array.isArray(value)
++    ? value as Record<string, unknown>
++    : {};
++}
++
++export function readOverloadRetryHeaders(
++  ...sources: unknown[]
++): Record<string, string> | undefined {
++  const entries = sources.flatMap(
++    (source) => Object.entries(asRecord(source))
++  );
++
++  // Explicit stop instructions take precedence.
++  if (entries.some(([key, value]) =>
++    key.toLowerCase() === "x-retry-metadata" &&
++    (typeof value !== "string" || /NO_MORE_RETRY/i.test(value))
++  )) return undefined;
++
++  for (const [key, value] of entries) {
++    if (key.toLowerCase() !== "retry-after") continue;
++    if (typeof value !== "string") continue;
++
++    const raw = value.trim();
++
++    const validSeconds = /^[0-9]{1,10}$/.test(raw);
++    const validDate =
++      /^[A-Za-z]{3}, .* GMT$/.test(raw) &&
++      Number.isFinite(Date.parse(raw));
++
++    if (validSeconds || validDate) {
++      return { "retry-after": raw };
++    }
++  }
++
++  return undefined;
++}
+diff --git a/open-sse/utils/streamErrorFormat.ts b/open-sse/utils/streamErrorFormat.ts
+index 223dcefb..ee6b76ba 100644
+--- a/open-sse/utils/streamErrorFormat.ts
++++ b/open-sse/utils/streamErrorFormat.ts
+@@ -1,3 +1,4 @@
++import { readOverloadRetryHeaders } from "./overloadRetryHeaders.ts";
+ import { FORMATS } from "../translator/formats.ts";
+ import { isContentPolicyRefusal } from "./contentPolicyError.ts";
+ import { buildErrorBody, sanitizeErrorMessage } from "./error.ts";
+@@ -24,6 +25,7 @@ export type StreamFailurePayload = {
+   message: string;
+   code?: string;
+   type?: string;
++  retryHeaders?: Record<string, string>;
+   /** The stream had already forwarded text/reasoning/tool output to the client. */
+   outputEmitted?: boolean;
+   streamSnapshot?: StreamFailureSnapshot;
+@@ -51,7 +53,9 @@ export function projectCompletedStreamError(
+     type: failure.type ?? "server_error",
+     // PROVIDER_SAFETY_STOPS_TERMINAL (#17049) keeps the upstream code; off, the status is the code.
+     code:
+-      (isProviderSafetyStopsEnabled() ? failure.code : undefined) ?? String(failure.status ?? 502),
++      (isProviderSafetyStopsEnabled() ||
++        failure.code === "server_is_overloaded"
++        ? failure.code : undefined) ?? String(failure.status ?? 502),
+   }).error;
+ }
+ 
+@@ -247,6 +251,15 @@ export function normalizeStreamFailurePayload(payload: unknown): StreamFailurePa
+     status,
+     message,
+     code: safety?.code ?? code,
++    ...(!safety && code === "server_is_overloaded"
++      ? {
++          retryHeaders: readOverloadRetryHeaders(
++            error.headers,
++            record.headers,
++            response.headers
++          ),
++        }
++      : {}),
+     ...(safety ? { type: "invalid_request_error" } : type ? { type } : {}),
+     ...copyFailureSnapshot(record),
+   };
+@@ -295,10 +308,16 @@ export function projectStreamFailureEvent(payload: unknown): ProjectedStreamFail
+   const internalFailure = normalizeStreamFailurePayload(record);
+   if (!internalFailure) return null;
+ 
+-  const publicError = buildErrorBody(internalFailure.status, internalFailure.message, undefined, {
++  const normalizedPublicError = buildErrorBody(internalFailure.status, internalFailure.message, undefined, {
+     type: internalFailure.type ?? "server_error",
+     code: internalFailure.code ?? "stream_error",
+   }).error;
++  const publicError = {
++    ...normalizedPublicError,
++    ...(internalFailure.retryHeaders
++      ? { headers: internalFailure.retryHeaders }
++      : {}),
++  };
+   let publicPayload: JsonRecord;
+   if (isResponsesFailure) {
+     // Preserve protocol metadata and partial `output[].content[]` without passing output
+@@ -376,7 +395,12 @@ export function formatTranslatedStreamError(payload: unknown, sourceFormat?: str
+         created_at: Math.floor(Date.now() / 1000),
+         status: "failed",
+         background: false,
+-        error: errorBody.error,
++        error: {
++          ...errorBody.error,
++          ...(failure.retryHeaders
++            ? { headers: failure.retryHeaders }
++            : {}),
++        },
+         output: [],
+       },
+       // #14330: was hardcoded to 0 — see OPENAI_RESPONSES_ERROR_FRAME's comment in
+diff --git a/open-sse/utils/streamFailureBoundary.ts b/open-sse/utils/streamFailureBoundary.ts
+index f864170a..c967ec40 100644
+--- a/open-sse/utils/streamFailureBoundary.ts
++++ b/open-sse/utils/streamFailureBoundary.ts
+@@ -52,13 +52,33 @@ export function createStreamFailureAborter(context: AborterContext) {
+     }
+     let safeMessage = publicMessage || "Upstream failure";
+     if (options.notifyComplete && context.onComplete) {
+-      const body = buildErrorBody(failure.status, failure.message);
++      const base = buildErrorBody(failure.status, failure.message);
++      const body = failure.code === "server_is_overloaded"
++        ? {
++            ...base,
++            error: {
++              ...base.error,
++              code: "server_is_overloaded",
++              ...(failure.retryHeaders
++                ? { headers: failure.retryHeaders }
++                : {}),
++            },
++          }
++        : base;
+       safeMessage = body.error.message;
+       try {
+         context.onComplete({
+           status: failure.status,
+           usage: context.getUsage(),
+-          responseBody: body,
++          responseBody: failure.code === "server_is_overloaded"
++            ? {
++                ...body,
++                diagnostics: {
++                  output_emitted: failure.outputEmitted ?? null,
++                  retry_advice_present: Boolean(failure.retryHeaders),
++                },
++              }
++            : body,
+           ttft: context.timing.ttftMs(),
+           itlMs: context.timing.avgItlMs(),
+           interrupted: context.timing.interrupted,
+diff --git a/open-sse/utils/streamFailureFinalization.ts b/open-sse/utils/streamFailureFinalization.ts
+index 30b051c1..33f7a57f 100644
+--- a/open-sse/utils/streamFailureFinalization.ts
++++ b/open-sse/utils/streamFailureFinalization.ts
+@@ -1,3 +1,4 @@
++import { readOverloadRetryHeaders } from "./overloadRetryHeaders.ts";
+ import {
+   finalizeMostRecentPendingRequest,
+   finalizePendingRequestById,
+@@ -312,14 +313,51 @@ export function createStreamFailureFinalizers({
+     const message = failure.message || "Upstream stream error";
+     const classification =
+       failure.code || failure.type ? { code: failure.code, type: failure.type } : undefined;
+-    const errorBody = buildErrorBody(status, message, undefined, classification);
++    const baseErrorBody = buildErrorBody(status, message, undefined, classification);
++    const isOverload = failure.code === "server_is_overloaded";
++
++    const retryHeaders = isOverload
++      ? readOverloadRetryHeaders(failure.retryHeaders)
++      : undefined;
++
++    const errorBody = {
++      ...baseErrorBody,
++      error: {
++        ...baseErrorBody.error,
++        ...(retryHeaders ? { headers: retryHeaders } : {}),
++      },
++    };
++
++    let outputEmitted: boolean | null = failure.outputEmitted ?? null;
++
++    if (isOverload && outputEmitted === null) {
++      try {
++        outputEmitted = hasEmittedOutput();
++      } catch {
++        outputEmitted = null;
++      }
++    }
++
++    const diagnostics = isOverload
++      ? {
++          failure_finalizer: "streamFailureFinalization",
++          output_emitted: outputEmitted,
++          retry_advice_present: Boolean(retryHeaders),
++          provider_event_count: readFailureEventCount(failure),
++        }
++      : undefined;
+     const projectedCode = errorBody.error.code || String(status);
+     if (!isFailureCompletionRecorded()) {
+       onStreamComplete({
+         status,
+         usage: null,
+-        responseBody: errorBody,
+-        providerPayload: buildFailureProviderPayload(errorBody, failure),
++        responseBody: diagnostics
++          ? { ...errorBody, diagnostics }
++          : errorBody,
++        providerPayload: {
++          ...buildFailureProviderPayload(errorBody, failure),
++          ...(diagnostics ? { diagnostics } : {}),
++        },
+         clientPayload: errorBody,
+         error: message,
+         errorCode: projectedCode,
+diff --git a/tests/unit/codex-capacity-artifact-persistence.test.ts b/tests/unit/codex-capacity-artifact-persistence.test.ts
+new file mode 100644
+index 00000000..6ead0557
+--- /dev/null
++++ b/tests/unit/codex-capacity-artifact-persistence.test.ts
+@@ -0,0 +1,132 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++
++import {
++  useDecollidedMigrationsDir
++} from "./helpers/decollidedMigrationsDir.ts";
++
++useDecollidedMigrationsDir();
++
++const dir = fs.mkdtempSync(
++  path.join(os.tmpdir(), "omni-capacity-test-")
++);
++
++process.env.DATA_DIR = dir;
++
++const core = await import("../../src/lib/db/core.ts");
++
++const logs = await import(
++  "../../src/lib/usage/callLogs.ts"
++);
++
++const writer = await import(
++  "../../src/lib/usage/callLogArtifactWriter.ts"
++);
++
++const { protectErrorPayloadForLog } = await import(
++  "../../src/lib/logPayloads.ts"
++);
++
++const { createStreamFailureFinalizers } = await import(
++  "../../open-sse/utils/streamFailureFinalization.ts"
++);
++
++test.after(async () => {
++  await logs.waitForCallLogSaves(60000);
++  await writer.closeCallLogArtifactWriter();
++  core.resetDbInstance();
++  fs.rmSync(dir, { recursive: true, force: true });
++});
++
++for (const withAdvice of [true, false]) {
++  test(`overload artifact roundtrip, advice=${withAdvice}`, async () => {
++    let completion: any;
++
++    const { handleStreamFailure } =
++      createStreamFailureFinalizers({
++        isFailureCompletionRecorded: () => false,
++        onStreamComplete: value => {
++          completion = value;
++        },
++        persistFailureUsage: () => {},
++        hasEmittedOutput: () => false,
++      });
++
++    handleStreamFailure({
++      status: 502,
++      code: "server_is_overloaded",
++      type: "server_error",
++      message: "Temporary upstream overload",
++      ...(withAdvice
++        ? { retryHeaders: { "retry-after": "15" } }
++        : {}),
++    });
++
++    assert.ok(completion);
++
++    const id = crypto.randomUUID();
++
++    await logs.saveCallLog({
++      id,
++      method: "POST",
++      path: "/v1/responses",
++      status: completion.status,
++      model: "test-model",
++      provider: "codex",
++      duration: 6000,
++      responseBody: completion.responseBody,
++      error: completion.error,
++    });
++
++    assert.equal(
++      await logs.waitForCallLogSaves(60000),
++      true
++    );
++
++    const row = core.getDbInstance().prepare(`
++      SELECT detail_state, artifact_relpath
++      FROM call_logs WHERE id = ?
++    `).get(id) as any;
++
++    assert.equal(row.detail_state, "ready");
++    assert.ok(row.artifact_relpath);
++
++    const artifact = JSON.parse(fs.readFileSync(
++      path.join(dir, "call_logs", row.artifact_relpath),
++      "utf8"
++    ));
++
++    const body = artifact.responseBody;
++
++    assert.equal(body.error.code, "server_is_overloaded");
++    assert.equal(body.diagnostics.output_emitted, false);
++    assert.equal(body.diagnostics.retry_advice_present, withAdvice);
++    assert.equal(
++      body.error.headers?.["retry-after"],
++      withAdvice ? "15" : undefined
++    );
++  });
++}
++
++test("sanitizer still removes credentials and opaque codes", () => {
++  const result = protectErrorPayloadForLog({
++    error: {
++      code: "opaque-private-code-123456789",
++      type: "server_error",
++      message: "Test failure",
++      headers: {
++        authorization: "Bearer fake-test-credential",
++        cookie: "fake-test-cookie",
++      },
++    },
++  });
++
++  const serialized = JSON.stringify(result);
++
++  assert.doesNotMatch(serialized, /fake-test-credential/);
++  assert.doesNotMatch(serialized, /fake-test-cookie/);
++  assert.doesNotMatch(serialized, /opaque-private-code/);
++});
+diff --git a/tests/unit/codex-capacity-retry-metadata.test.ts b/tests/unit/codex-capacity-retry-metadata.test.ts
+new file mode 100644
+index 00000000..f245ad71
+--- /dev/null
++++ b/tests/unit/codex-capacity-retry-metadata.test.ts
+@@ -0,0 +1,292 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++
++import {
++  normalizeStreamFailurePayload,
++  projectStreamFailureEvent,
++  formatTranslatedStreamError,
++  projectCompletedStreamError,
++} from "../../open-sse/utils/streamErrorFormat.ts";
++
++function event(
++  headers: Record<string, string> = {},
++  code = "server_is_overloaded"
++) {
++  return {
++    type: "response.failed",
++    response: {
++      id: "resp_test",
++      status: "failed",
++      error: {
++        code,
++        type: "server_error",
++        message: "Temporary upstream failure",
++        headers,
++      },
++      output: [],
++    },
++  };
++}
++
++test("preserves explicit overload retry advice", () => {
++  const failure = normalizeStreamFailurePayload(
++    event({ "Retry-After": "15" })
++  );
++
++  assert.equal(failure?.code, "server_is_overloaded");
++  assert.deepEqual(failure?.retryHeaders, {
++    "retry-after": "15",
++  });
++});
++
++test("preserves retry advice in client SSE", () => {
++  const wire = formatTranslatedStreamError(
++    event({ "Retry-After": "15" }),
++    "openai-responses"
++  );
++
++  const line = wire.split("\n")
++    .find(line => line.startsWith("data: "));
++
++  assert.ok(line);
++
++  const payload = JSON.parse(line.slice(6));
++
++  assert.equal(
++    payload.response.error.code,
++    "server_is_overloaded"
++  );
++
++  assert.equal(
++    payload.response.error.headers["retry-after"],
++    "15"
++  );
++});
++
++test("same-format projection preserves retry advice", () => {
++  const result = projectStreamFailureEvent(
++    event({ "retry-after": "15" })
++  );
++
++  assert.ok(result);
++
++  const response = result.publicPayload.response as {
++    error: { headers?: Record<string, string> }
++  };
++
++  assert.equal(
++    response.error.headers?.["retry-after"],
++    "15"
++  );
++});
++
++test("does not invent missing retry advice", () => {
++  assert.equal(
++    normalizeStreamFailurePayload(event())?.retryHeaders,
++    undefined
++  );
++});
++
++test("explicit stop instruction suppresses retry advice", () => {
++  const failure = normalizeStreamFailurePayload(event({
++    "Retry-After": "15",
++    "x-retry-metadata": "NO_MORE_RETRY",
++  }));
++
++  assert.equal(failure?.retryHeaders, undefined);
++});
++
++test("rejects malformed retry advice", () => {
++  for (const value of ["invalid", "-1", "1.5", ""]) {
++    assert.equal(
++      normalizeStreamFailurePayload(
++        event({ "Retry-After": value })
++      )?.retryHeaders,
++      undefined
++    );
++  }
++});
++
++test("does not extend policy or quota retry behavior", () => {
++  for (const code of [
++    "policy_capacity_unavailable",
++    "insufficient_quota",
++    "permission_denied",
++  ]) {
++    assert.equal(
++      normalizeStreamFailurePayload(
++        event({ "Retry-After": "15" }, code)
++      )?.retryHeaders,
++      undefined
++    );
++  }
++});
++
++test("preserves overload code in completed stream diagnostics", () => {
++  const failure = normalizeStreamFailurePayload(event());
++
++  assert.equal(
++    projectCompletedStreamError(failure)?.code,
++    "server_is_overloaded"
++  );
++});
++
++import {
++  withEarlyStreamKeepalive,
++  OPENAI_RESPONSES_ERROR_FRAME,
++} from "../../open-sse/utils/earlyStreamKeepalive.ts";
++
++async function simulateSlowOverload(
++  headers: Record<string, string>
++) {
++  let resolve!: (response: Response) => void;
++
++  const pending = new Promise<Response>(r => {
++    resolve = r;
++  });
++
++  const wrapped = await withEarlyStreamKeepalive(
++    pending,
++    {
++      thresholdMs: 1,
++      errorFrame: OPENAI_RESPONSES_ERROR_FRAME,
++    }
++  );
++
++  resolve(Response.json({
++    error: {
++      type: "server_error",
++      code: "server_is_overloaded",
++      message: "Temporary overload",
++    },
++  }, {
++    status: 503,
++    headers,
++  }));
++
++  assert.equal(wrapped.status, 200);
++
++  const text = await wrapped.text();
++
++  const frames = text.split("\n")
++    .filter(line => line.startsWith("data: "))
++    .map(line => JSON.parse(line.slice(6)));
++
++  const failure = frames.find(frame =>
++    frame.error?.code === "server_is_overloaded"
++  );
++
++  assert.ok(failure);
++
++  return failure;
++}
++
++test("keepalive preserves overload retry advice", async () => {
++  const failure = await simulateSlowOverload({
++    "Retry-After": "15",
++  });
++
++  assert.equal(failure.error.headers["retry-after"], "15");
++});
++
++test("keepalive respects explicit stop instruction", async () => {
++  const failure = await simulateSlowOverload({
++    "Retry-After": "15",
++    "x-retry-metadata": "NO_MORE_RETRY",
++  });
++
++  assert.equal(failure.error.headers, undefined);
++  assert.equal(failure.retry_after_seconds, undefined);
++});
++
++test("keepalive does not invent overload retry advice", async () => {
++  const failure = await simulateSlowOverload({});
++
++  assert.equal(failure.error.headers, undefined);
++});
++
++import {
++  createStreamFailureFinalizers,
++  type StreamCompletionPayload,
++} from "../../open-sse/utils/streamFailureFinalization.ts";
++
++for (const emitted of [false, true]) {
++  test(`finalizer preserves overload diagnostics, output=${emitted}`, () => {
++    const completions: StreamCompletionPayload[] = [];
++
++    const { handleStreamFailure } = createStreamFailureFinalizers({
++      isFailureCompletionRecorded: () => false,
++      onStreamComplete: payload => completions.push(payload),
++      persistFailureUsage: () => {},
++      hasEmittedOutput: () => emitted,
++    });
++
++    const failure = normalizeStreamFailurePayload(
++      event({ "Retry-After": "15" })
++    );
++
++    assert.ok(failure);
++    assert.equal(handleStreamFailure(failure), true);
++    assert.equal(completions.length, 1);
++
++    const completion = completions[0];
++    const body = completion.responseBody as any;
++
++    assert.equal(completion.status, 502);
++    assert.equal(completion.errorCode, "server_is_overloaded");
++    assert.equal(body.error.code, "server_is_overloaded");
++    assert.equal(body.error.headers["retry-after"], "15");
++
++    assert.equal(
++      body.diagnostics.failure_finalizer,
++      "streamFailureFinalization"
++    );
++
++    assert.equal(body.diagnostics.output_emitted, emitted);
++    assert.equal(body.diagnostics.retry_advice_present, true);
++  });
++}
++
++test("finalizer never invents missing retry instructions", () => {
++  const completions: StreamCompletionPayload[] = [];
++
++  const { handleStreamFailure } = createStreamFailureFinalizers({
++    isFailureCompletionRecorded: () => false,
++    onStreamComplete: payload => completions.push(payload),
++    persistFailureUsage: () => {},
++  });
++
++  const failure = normalizeStreamFailurePayload(event());
++  assert.ok(failure);
++
++  handleStreamFailure(failure);
++
++  const body = completions[0].responseBody as any;
++
++  assert.equal(body.error.headers, undefined);
++  assert.equal(body.diagnostics.retry_advice_present, false);
++});
++
++test("finalizer preserves non-overload error behavior", () => {
++  const completions: StreamCompletionPayload[] = [];
++
++  const { handleStreamFailure } = createStreamFailureFinalizers({
++    isFailureCompletionRecorded: () => false,
++    onStreamComplete: payload => completions.push(payload),
++    persistFailureUsage: () => {},
++  });
++
++  handleStreamFailure({
++    status: 429,
++    message: "Quota exceeded",
++    code: "usage_limit_reached",
++    type: "rate_limit_error",
++  });
++
++  const body = completions[0].responseBody as any;
++
++  assert.equal(completions[0].status, 429);
++  assert.equal(body.error.code, "usage_limit_reached");
++  assert.equal(body.error.headers, undefined);
++  assert.equal(body.diagnostics, undefined);
++});
