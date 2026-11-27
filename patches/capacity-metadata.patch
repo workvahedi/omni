@@ -1,0 +1,248 @@
+diff --git a/open-sse/utils/streamErrorFormat.ts b/open-sse/utils/streamErrorFormat.ts
+index 223dcefb..1e2fc1f8 100644
+--- a/open-sse/utils/streamErrorFormat.ts
++++ b/open-sse/utils/streamErrorFormat.ts
+@@ -24,6 +24,7 @@ export type StreamFailurePayload = {
+   message: string;
+   code?: string;
+   type?: string;
++  retryHeaders?: Record<string, string>;
+   /** The stream had already forwarded text/reasoning/tool output to the client. */
+   outputEmitted?: boolean;
+   streamSnapshot?: StreamFailureSnapshot;
+@@ -51,7 +52,9 @@ export function projectCompletedStreamError(
+     type: failure.type ?? "server_error",
+     // PROVIDER_SAFETY_STOPS_TERMINAL (#17049) keeps the upstream code; off, the status is the code.
+     code:
+-      (isProviderSafetyStopsEnabled() ? failure.code : undefined) ?? String(failure.status ?? 502),
++      (isProviderSafetyStopsEnabled() ||
++        failure.code === "server_is_overloaded"
++        ? failure.code : undefined) ?? String(failure.status ?? 502),
+   }).error;
+ }
+ 
+@@ -59,6 +62,38 @@ function asRecord(value: unknown): JsonRecord {
+   return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
+ }
+ 
++function readOverloadRetryHeaders(
++  ...sources: unknown[]
++): Record<string, string> | undefined {
++  const entries = sources.flatMap(
++    (source) => Object.entries(asRecord(source))
++  );
++
++  // Explicit stop instructions take precedence.
++  if (entries.some(([key, value]) =>
++    key.toLowerCase() === "x-retry-metadata" &&
++    (typeof value !== "string" || /NO_MORE_RETRY/i.test(value))
++  )) return undefined;
++
++  for (const [key, value] of entries) {
++    if (key.toLowerCase() !== "retry-after") continue;
++    if (typeof value !== "string") continue;
++
++    const raw = value.trim();
++
++    const validSeconds = /^[0-9]{1,10}$/.test(raw);
++    const validDate =
++      /^[A-Za-z]{3}, .* GMT$/.test(raw) &&
++      Number.isFinite(Date.parse(raw));
++
++    if (validSeconds || validDate) {
++      return { "retry-after": raw };
++    }
++  }
++
++  return undefined;
++}
++
+ function copyFailureSnapshot(record: JsonRecord): Pick<StreamFailurePayload, "streamSnapshot"> {
+   const snapshot = record.streamSnapshot;
+   if (snapshot === undefined) return {};
+@@ -247,6 +282,15 @@ export function normalizeStreamFailurePayload(payload: unknown): StreamFailurePa
+     status,
+     message,
+     code: safety?.code ?? code,
++    ...(!safety && code === "server_is_overloaded"
++      ? {
++          retryHeaders: readOverloadRetryHeaders(
++            error.headers,
++            record.headers,
++            response.headers
++          ),
++        }
++      : {}),
+     ...(safety ? { type: "invalid_request_error" } : type ? { type } : {}),
+     ...copyFailureSnapshot(record),
+   };
+@@ -295,10 +339,16 @@ export function projectStreamFailureEvent(payload: unknown): ProjectedStreamFail
+   const internalFailure = normalizeStreamFailurePayload(record);
+   if (!internalFailure) return null;
+ 
+-  const publicError = buildErrorBody(internalFailure.status, internalFailure.message, undefined, {
++  const normalizedPublicError = buildErrorBody(internalFailure.status, internalFailure.message, undefined, {
+     type: internalFailure.type ?? "server_error",
+     code: internalFailure.code ?? "stream_error",
+   }).error;
++  const publicError = {
++    ...normalizedPublicError,
++    ...(internalFailure.retryHeaders
++      ? { headers: internalFailure.retryHeaders }
++      : {}),
++  };
+   let publicPayload: JsonRecord;
+   if (isResponsesFailure) {
+     // Preserve protocol metadata and partial `output[].content[]` without passing output
+@@ -376,7 +426,12 @@ export function formatTranslatedStreamError(payload: unknown, sourceFormat?: str
+         created_at: Math.floor(Date.now() / 1000),
+         status: "failed",
+         background: false,
+-        error: errorBody.error,
++        error: {
++          ...errorBody.error,
++          ...(failure.retryHeaders
++            ? { headers: failure.retryHeaders }
++            : {}),
++        },
+         output: [],
+       },
+       // #14330: was hardcoded to 0 — see OPENAI_RESPONSES_ERROR_FRAME's comment in
+diff --git a/tests/unit/codex-capacity-retry-metadata.test.ts b/tests/unit/codex-capacity-retry-metadata.test.ts
+new file mode 100644
+index 00000000..d9b7c195
+--- /dev/null
++++ b/tests/unit/codex-capacity-retry-metadata.test.ts
+@@ -0,0 +1,132 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++
++import {
++  normalizeStreamFailurePayload,
++  projectStreamFailureEvent,
++  formatTranslatedStreamError,
++  projectCompletedStreamError,
++} from "../../open-sse/utils/streamErrorFormat.ts";
++
++function event(
++  headers: Record<string, string> = {},
++  code = "server_is_overloaded"
++) {
++  return {
++    type: "response.failed",
++    response: {
++      id: "resp_test",
++      status: "failed",
++      error: {
++        code,
++        type: "server_error",
++        message: "Temporary upstream failure",
++        headers,
++      },
++      output: [],
++    },
++  };
++}
++
++test("preserves explicit overload retry advice", () => {
++  const failure = normalizeStreamFailurePayload(
++    event({ "Retry-After": "15" })
++  );
++
++  assert.equal(failure?.code, "server_is_overloaded");
++  assert.deepEqual(failure?.retryHeaders, {
++    "retry-after": "15",
++  });
++});
++
++test("preserves retry advice in client SSE", () => {
++  const wire = formatTranslatedStreamError(
++    event({ "Retry-After": "15" }),
++    "openai-responses"
++  );
++
++  const line = wire.split("\n")
++    .find(line => line.startsWith("data: "));
++
++  assert.ok(line);
++
++  const payload = JSON.parse(line.slice(6));
++
++  assert.equal(
++    payload.response.error.code,
++    "server_is_overloaded"
++  );
++
++  assert.equal(
++    payload.response.error.headers["retry-after"],
++    "15"
++  );
++});
++
++test("same-format projection preserves retry advice", () => {
++  const result = projectStreamFailureEvent(
++    event({ "retry-after": "15" })
++  );
++
++  assert.ok(result);
++
++  const response = result.publicPayload.response as {
++    error: { headers?: Record<string, string> }
++  };
++
++  assert.equal(
++    response.error.headers?.["retry-after"],
++    "15"
++  );
++});
++
++test("does not invent missing retry advice", () => {
++  assert.equal(
++    normalizeStreamFailurePayload(event())?.retryHeaders,
++    undefined
++  );
++});
++
++test("explicit stop instruction suppresses retry advice", () => {
++  const failure = normalizeStreamFailurePayload(event({
++    "Retry-After": "15",
++    "x-retry-metadata": "NO_MORE_RETRY",
++  }));
++
++  assert.equal(failure?.retryHeaders, undefined);
++});
++
++test("rejects malformed retry advice", () => {
++  for (const value of ["invalid", "-1", "1.5", ""]) {
++    assert.equal(
++      normalizeStreamFailurePayload(
++        event({ "Retry-After": value })
++      )?.retryHeaders,
++      undefined
++    );
++  }
++});
++
++test("does not extend policy or quota retry behavior", () => {
++  for (const code of [
++    "policy_capacity_unavailable",
++    "insufficient_quota",
++    "permission_denied",
++  ]) {
++    assert.equal(
++      normalizeStreamFailurePayload(
++        event({ "Retry-After": "15" }, code)
++      )?.retryHeaders,
++      undefined
++    );
++  }
++});
++
++test("preserves overload code in completed stream diagnostics", () => {
++  const failure = normalizeStreamFailurePayload(event());
++
++  assert.equal(
++    projectCompletedStreamError(failure)?.code,
++    "server_is_overloaded"
++  );
++});
