@@ -1,0 +1,3673 @@
+diff --git a/open-sse/executors/codex.ts b/open-sse/executors/codex.ts
+index 0424607e751b166200d13b7e6d64048a9d1fab55..1362aeafbe491626950a0708e25284742687eed8 100644
+--- a/open-sse/executors/codex.ts
++++ b/open-sse/executors/codex.ts
+@@ -1,3 +1,4 @@
++import { captureR9, markR9 } from "../utils/codexR9Trace.ts";
+ import { createRequire } from "module";
+ import { scopeCodexServiceTierDefault } from "../config/codexServiceTierModels.ts";
+ import { getCodexRequestDefaults } from "@/lib/providers/requestDefaults";
+@@ -686,6 +687,9 @@ export async function peekCodexSseTransientError(
+     return { matched: null, message: null, replacementBody: null };
+   }
+ 
++  const r9 = captureR9("codex");
++  const r9PeekStart = r9 ? performance.now() : 0;
++  let r9FirstByte = false;
+   const reader = response.body.getReader();
+   const decoder = new TextDecoder();
+   const chunks: Uint8Array[] = [];
+@@ -697,6 +701,7 @@ export async function peekCodexSseTransientError(
+     while (peekedBytes < CODEX_SSE_PEEK_MAX_BYTES) {
+       const { done, value, timedOut } = await readCodexPeekChunk(reader, timeoutMs);
+       if (timedOut) {
++        if (r9) markR9(r9, "codex_peek_finished", { outcome: "timeout", durationMs: performance.now() - r9PeekStart });
+         return { matched: null, message: null, replacementBody: null, timedOut: true };
+       }
+       if (done) {
+@@ -706,6 +711,10 @@ export async function peekCodexSseTransientError(
+         break;
+       }
+       if (!value) continue;
++      if (r9 && !r9FirstByte && value.byteLength > 0) {
++        r9FirstByte = true;
++        markR9(r9, "codex_peek_first_bytes", { durationMs: performance.now() - r9PeekStart });
++      }
+       chunks.push(value);
+       // A single upstream chunk can exceed the peek budget. Retain its original
+       // bytes for passthrough, but do not inspect or decode beyond that budget.
+@@ -716,6 +725,7 @@ export async function peekCodexSseTransientError(
+       if (decision) break;
+     }
+   } catch (err) {
++    markR9(r9, "codex_peek_read_error", { outcome: "read_error" });
+     console.warn(
+       `[codex] peekCodexSseTransientError: read error, passing stream through: ${
+         err instanceof Error ? err.message : String(err)
+@@ -724,6 +734,7 @@ export async function peekCodexSseTransientError(
+   }
+ 
+   if (decision?.kind === "failure") {
++    if (r9) markR9(r9, "codex_peek_finished", { outcome: decision.modelUnavailable ? "model_unavailable" : "transient", durationMs: performance.now() - r9PeekStart });
+     try {
+       await reader.cancel();
+     } catch {
+@@ -743,6 +754,7 @@ export async function peekCodexSseTransientError(
+   // on an already-disturbed body throws "Response body is already used" on
+   // undici (every non-stream Codex request 502'd, then got mis-classified as a
+   // 60s rate limit). Keep the original reader; never touch response.body again.
++  if (r9) markR9(r9, "codex_peek_finished", { outcome: "passthrough", durationMs: performance.now() - r9PeekStart });
+   const upstreamReader = reader;
+   const replacementBody = buildCodexTimeoutSafePassthroughBody(chunks, upstreamReader, timeoutMs);
+ 
+diff --git a/open-sse/handlers/chatCore/executeProviderRequest.ts b/open-sse/handlers/chatCore/executeProviderRequest.ts
+index 3db3e0ecb5d5f8190f91e7a1eb6438afc0631cb9..614c272c44c94af46e81cde329a8a3b29bfe0297 100644
+--- a/open-sse/handlers/chatCore/executeProviderRequest.ts
++++ b/open-sse/handlers/chatCore/executeProviderRequest.ts
+@@ -1,3 +1,4 @@
++import { markR9, newR9Execution, r9ErrorCode, runWithR9Execution } from "../../utils/codexR9Trace.ts";
+ import type {
+   HttpAttemptSelection,
+   HttpAttemptRejectionSlot,
+@@ -294,6 +295,7 @@ export async function executeProviderRequest(
+           const execCreds = getExecutionCredentials();
+           const executionConnectionId = getExecutionConnectionId(execCreds);
+           const attemptConnectionId = executionConnectionId || connectionId;
++          const r9 = newR9Execution(provider, modelToCall, attemptConnectionId);
+           const ownerFence =
+             provider === "codex"
+               ? captureCodexConnectionFence(execCreds ?? {}, String(attemptConnectionId || ""))
+@@ -340,6 +342,8 @@ export async function executeProviderRequest(
+             attemptConnectionId ?? undefined
+           );
+           const gateStartedAt = Date.now();
++          const r9GateStart = r9 ? performance.now() : 0;
++          markR9(r9, "admission_wait_started");
+           const releaseAccountSemaphore = await acquireConcurrencyGates(
+             [
+               {
+@@ -364,13 +368,18 @@ export async function executeProviderRequest(
+               maxQueueSize: resilienceSettings.requestQueue.maxQueueDepth,
+               signal: streamController.signal,
+             }
+-          ).catch(rethrowAdmissionError);
++          ).catch((error) => {
++            if (r9) markR9(r9, "admission_failed", { durationMs: performance.now() - r9GateStart, code: r9ErrorCode(error) });
++            return rethrowAdmissionError(error);
++          });
++          if (r9) markR9(r9, "admission_acquired", { durationMs: performance.now() - r9GateStart });
+           const remainingAfterGate = remainingQueueBudgetMs(maxWaitMs, gateStartedAt);
+           trace("post_semaphore", { maxWaitMs, remainingAfterGate });
+           updatePendingScope(pendingScope, {
+             stage: "waiting_rate_limit",
+           });
+ 
++          const r9RateStart = r9 ? performance.now() : 0;
+           try {
+             trace("pre_rate_limit", { connectionId: attemptConnectionId });
+             const rawExecutorResult = await withRateLimit(
+@@ -378,6 +387,7 @@ export async function executeProviderRequest(
+               attemptConnectionId,
+               modelToCall,
+               async () => {
++                if (r9) markR9(r9, "rate_limit_slot_acquired", { durationMs: performance.now() - r9RateStart });
+                 trace("inside_rate_limit", { connectionId: attemptConnectionId });
+                 updatePendingScope(pendingScope, {
+                   stage: "rate_limit_slot_acquired",
+@@ -396,7 +406,8 @@ export async function executeProviderRequest(
+                   execute: (signal) =>
+                     runWithCapture(providerRequestCapture, () => {
+                       noteUpstreamDispatch();
+-                      return executor.execute({
++                      markR9(r9, "executor_started");
++                      return runWithR9Execution(r9, () => executor.execute({
+                         model: modelToCall,
+                         body: bodyToSend,
+                         stream: upstreamStream,
+@@ -411,7 +422,7 @@ export async function executeProviderRequest(
+                         skipUpstreamRetry,
+                         contextEditing: { enabled: contextEditingEnabled },
+                         correlationId,
+-                      });
++                      }));
+                     }),
+                 });
+               },
+@@ -429,6 +440,7 @@ export async function executeProviderRequest(
+               res.response,
+               markEmptyTurnExecution(res.response, res.url, execCreds)
+             );
++            markR9(r9, "executor_returned", { status: res?.response?.status, httpAttemptId: res.upstreamHttpSelection?.current?.record.id });
+             trace("post_executor", { status: res?.response?.status });
+ 
+             // When a payload override rewrote body.model (custom-model alias →
+@@ -607,7 +619,9 @@ export async function executeProviderRequest(
+                       execute: (signal) =>
+                         runWithCapture(providerRequestCapture, () => {
+                           noteUpstreamDispatch();
+-                          return executor.execute({
++                          const recoveryR9 = r9 ? newR9Execution(provider, modelToCall, attemptConnectionId, r9) : undefined;
++                          markR9(recoveryR9, "stream_recovery_executor_started");
++                          return runWithR9Execution(recoveryR9, () => executor.execute({
+                             model: modelToCall,
+                             body,
+                             stream: upstreamStream,
+@@ -622,7 +636,7 @@ export async function executeProviderRequest(
+                             skipUpstreamRetry,
+                             contextEditing: { enabled: contextEditingEnabled },
+                             correlationId,
+-                          });
++                          }));
+                         }),
+                     });
+                     const retryRes = normalizeExecutorResult(retryRaw);
+@@ -708,6 +722,7 @@ export async function executeProviderRequest(
+               _accountSemaphoreRelease: releaseAccountSemaphore,
+             };
+           } catch (error) {
++            if (r9) markR9(r9, "execution_threw", { code: r9ErrorCode(error) });
+             releaseAccountSemaphore();
+             throw error;
+           }
+diff --git a/open-sse/handlers/chatCore/nonStreamingResponse.ts b/open-sse/handlers/chatCore/nonStreamingResponse.ts
+index 05a8ec697be6a25614cf454d9fccd833c3dcbd04..de1f7dd0a63dfc76688dcfb384c3ded2f52a3464 100644
+--- a/open-sse/handlers/chatCore/nonStreamingResponse.ts
++++ b/open-sse/handlers/chatCore/nonStreamingResponse.ts
+@@ -44,6 +44,7 @@ export {
+ };
+ 
+ import { HTTP_STATUS } from "../../config/constants.ts";
++import { localAdmissionRetryAfterMs } from "../../utils/localAdmissionRetry.ts";
+ import { buildMalformedResponseDiagnostic } from "../../utils/responseShapeDiagnostic.ts";
+ 
+ import { lockModel } from "../../services/accountFallback.ts";
+@@ -1230,6 +1231,8 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
+         status: `FAILED ${semaphoreCode}`,
+       }).catch(() => {});
+       const failureMessage = sanitizeErrorMessage(errorMetadata.message) || "Semaphore timeout";
++      const publicSemaphoreCode =
++        semaphoreCode === "SEMAPHORE_QUEUE_FULL" ? "semaphore_queue_full" : "semaphore_timeout";
+       persistAttemptLogs({
+         upstreamHttpSelection: null,
+         status: HTTP_STATUS.RATE_LIMITED,
+@@ -1240,7 +1243,13 @@ export async function runNonStreamingResponse(deps: NonStreamingDeps) {
+         cacheSource: "upstream",
+       });
+       persistFailureUsage(HTTP_STATUS.RATE_LIMITED, semaphoreCode);
+-      const result = createErrorResult(HTTP_STATUS.RATE_LIMITED, failureMessage);
++      const result = createErrorResult(
++        HTTP_STATUS.RATE_LIMITED,
++        failureMessage,
++        localAdmissionRetryAfterMs(),
++        publicSemaphoreCode,
++        "rate_limit_error"
++      );
+       return {
+         response: {
+           ...result,
+diff --git a/open-sse/handlers/chatCore/streamErrorResult.ts b/open-sse/handlers/chatCore/streamErrorResult.ts
+index 7bc0dbaaaf31155242a1abce82a76da11039d0a5..7cace7152da1989517388184108125dd7498db7e 100644
+--- a/open-sse/handlers/chatCore/streamErrorResult.ts
++++ b/open-sse/handlers/chatCore/streamErrorResult.ts
+@@ -9,6 +9,15 @@
+  */
+ 
+ import { buildErrorBody, sanitizeErrorMessage } from "../../utils/error.ts";
++import {
++  buildSyntheticResponsesFailedEvent,
++  buildSyntheticResponsesFailureId,
++} from "../../utils/responsesSequence.ts";
++import {
++  isLocalAdmissionCode,
++  localAdmissionReason,
++  localAdmissionRetryAfterSeconds,
++} from "../../utils/localAdmissionRetry.ts";
+ 
+ export interface SafeErrorMetadata {
+   code?: string;
+@@ -69,11 +78,37 @@ export function createStreamingErrorResult(
+   statusCode: number,
+   message: string,
+   code?: string,
+-  type?: string
++  type?: string,
++  responsesFormat = false,
++  reason?: string,
++  retryAfterSeconds?: number
+ ) {
+-  const errorBody = buildErrorBody(statusCode, message, undefined, { code, type });
++  const localReason = localAdmissionReason(code);
++  const publicCode = localReason || code;
++  const publicReason = reason || localReason;
++  const retryAfter =
++    retryAfterSeconds ??
++    (isLocalAdmissionCode(code) ? localAdmissionRetryAfterSeconds() : undefined);
++  const errorBody = buildErrorBody(statusCode, message, undefined, {
++    code: publicCode,
++    type,
++    reason: publicReason,
++    retryAfter,
++  });
+ 
+-  const body = `data: ${JSON.stringify(errorBody)}\n\ndata: [DONE]\n\n`;
++  const body = responsesFormat
++    ? `data: ${JSON.stringify(
++        buildSyntheticResponsesFailedEvent({
++          id: buildSyntheticResponsesFailureId(),
++          object: "response",
++          created_at: Math.floor(Date.now() / 1000),
++          status: "failed",
++          background: false,
++          error: errorBody.error,
++          output: [],
++        })
++      )}\n\n`
++    : `data: ${JSON.stringify(errorBody)}\n\ndata: [DONE]\n\n`;
+ 
+   return {
+     success: false as const,
+@@ -86,6 +121,9 @@ export function createStreamingErrorResult(
+         "Cache-Control": "no-cache, no-transform",
+         Connection: "keep-alive",
+         "X-Accel-Buffering": "no",
++        ...(typeof errorBody.error.retry_after === "number"
++          ? { "Retry-After": String(errorBody.error.retry_after) }
++          : {}),
+       },
+     }),
+   };
+diff --git a/open-sse/handlers/chatCore/streamingResponse.ts b/open-sse/handlers/chatCore/streamingResponse.ts
+index c5b71e36492c5e37b423b24631d8a9a42d6c0644..4146bba3d4e0fb125accc4c4b0057593f41dcf1a 100644
+--- a/open-sse/handlers/chatCore/streamingResponse.ts
++++ b/open-sse/handlers/chatCore/streamingResponse.ts
+@@ -1,3 +1,4 @@
++import { captureR9, markR9 } from "../../utils/codexR9Trace.ts";
+ import type {
+   HttpAttemptSelection,
+   HttpAttemptRejectionSlot,
+@@ -444,6 +445,8 @@ async function runStreamingResponseInner(deps: StreamingDeps) {
+         status: `FAILED ${semaphoreCode}`,
+       }).catch(() => {});
+       const failureMessage = sanitizeErrorMessage(errorMetadata.message) || "Semaphore timeout";
++      const publicSemaphoreCode =
++        semaphoreCode === "SEMAPHORE_QUEUE_FULL" ? "semaphore_queue_full" : "semaphore_timeout";
+       persistAttemptLogs({
+         upstreamHttpSelection,
+         status: HTTP_STATUS.RATE_LIMITED,
+@@ -455,8 +458,21 @@ async function runStreamingResponseInner(deps: StreamingDeps) {
+       });
+       persistFailureUsage(HTTP_STATUS.RATE_LIMITED, semaphoreCode);
+       const result = stream
+-        ? createStreamingErrorResult(HTTP_STATUS.RATE_LIMITED, failureMessage, semaphoreCode)
+-        : createErrorResult(HTTP_STATUS.RATE_LIMITED, failureMessage);
++        ? createStreamingErrorResult(
++            HTTP_STATUS.RATE_LIMITED,
++            failureMessage,
++            publicSemaphoreCode,
++            "rate_limit_error",
++            sourceFormat === FORMATS.OPENAI_RESPONSES || sourceFormat === FORMATS.OPENAI_RESPONSE,
++            publicSemaphoreCode
++          )
++        : createErrorResult(
++            HTTP_STATUS.RATE_LIMITED,
++            failureMessage,
++            undefined,
++            publicSemaphoreCode,
++            "rate_limit_error"
++          );
+       return {
+         response: {
+           ...result,
+@@ -921,6 +937,8 @@ async function runStreamingResponseInner(deps: StreamingDeps) {
+       upstreamErrorType = typeof details.errorType === "string" ? details.errorType : undefined;
+     }
+ 
++    markR9(captureR9(provider), "upstream_http_error_parsed", { model, account: connectionId, status: statusCode, code: upstreamErrorCode, type: upstreamErrorType, retryMs: retryAfterMs });
++
+     // Gateways like agentrouter misstate temporary quota exhaustion as 403/400,
+     // which downstream classification treats as AUTH_ERROR and clients like
+     // Claude Code treat as permanent. Restate to 429 (+ synthetic Retry-After)
+diff --git a/open-sse/handlers/chatCore/streamingTail.ts b/open-sse/handlers/chatCore/streamingTail.ts
+index 20e7acfb20575321fda4a575f07fd83d4dcb2fe6..4aa2e036f6d92db4a6cbb36033fda7d033d4e0ae 100644
+--- a/open-sse/handlers/chatCore/streamingTail.ts
++++ b/open-sse/handlers/chatCore/streamingTail.ts
+@@ -1,3 +1,4 @@
++import { captureR9, markR9 } from "../../utils/codexR9Trace.ts";
+ import { inheritEmptyTurnPolicy } from "../../utils/emptyTurnPolicy.ts";
+ import { getCodexClientSessionId } from "../../config/codexIdentity.ts";
+ import { modelAfterFamilyFallback } from "../../services/modelFamilyFallbackPolicy.ts";
+@@ -204,6 +205,8 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
+     );
+   }
+ 
++  const r9 = captureR9(provider);
++  const r9ReadinessStart = r9 ? performance.now() : 0;
+   let upstreamHttpSelection = deps.upstreamHttpSelection ?? null;
+   let streamReadiness =
+     jsonConversion.overCap ??
+@@ -221,6 +224,16 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
+           ? 1000
+           : undefined,
+     }));
++  if (r9) markR9(r9, "stream_readiness_checked", {
++    model, account: getCurrentConnectionId(), status: streamReadiness.response.status,
++    code: streamReadiness.ok === false ? streamReadiness.code : undefined,
++    type: streamReadiness.ok === false ? streamReadiness.type : undefined,
++    upstreamFailure: streamReadiness.ok === false ? streamReadiness.upstreamFailure === true : undefined,
++    durationMs: performance.now() - r9ReadinessStart,
++    outcome: streamReadiness.ok ? "success" : "failure",
++    httpAttemptId: upstreamHttpSelection?.current?.record.id,
++  });
++  const r9ReadinessFallbackStart = r9 ? performance.now() : 0;
+   // A stall is an upstream issue, not an account fault — the executor loop
+   // already ended at headers, so this bounded retry is the only recovery left.
+   const fallback = await maybeFallbackAfterReadiness({
+@@ -246,6 +259,13 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
+   providerResponse = fallback.providerResponse;
+   finalBody = fallback.finalBody;
+   upstreamHttpSelection = fallback.upstreamHttpSelection ?? null;
++  if (r9) markR9(r9, "stream_readiness_final", {
++    model, account: getCurrentConnectionId(), status: streamReadiness.response.status,
++    code: streamReadiness.ok === false ? streamReadiness.code : undefined,
++    type: streamReadiness.ok === false ? streamReadiness.type : undefined,
++    durationMs: performance.now() - r9ReadinessFallbackStart,
++    outcome: streamReadiness.ok ? "success" : "failure", httpAttemptId: upstreamHttpSelection?.current?.record.id,
++  });
+   if (streamReadiness.ok === false) {
+     const { response: failureResponse, reason } = streamReadiness;
+     const { classificationReason, upstreamDiagnostic } = streamReadiness;
+@@ -433,6 +453,11 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
+     const normalizedStreamStatus = streamStatus || 200;
+     if (streamCompletionRecorded) return;
+     streamCompletionRecorded = true;
++    markR9(r9, "stream_completed", {
++      model, account: pendingConnId ?? connectionId, status: normalizedStreamStatus,
++      code: streamErrorCode, firstOutputMs: ttft, outcome: normalizedStreamStatus === 200 ? "success" : "failure",
++      httpAttemptId: upstreamHttpSelection?.current?.record.id,
++    });
+     if (normalizedStreamStatus !== 200) {
+       if (streamFailureCompletionRecorded) return;
+       streamFailureCompletionRecorded = true;
+@@ -686,6 +711,7 @@ export async function runStreamingTail(deps: StreamingTailDeps) {
+   };
+ 
+   const streamFailureFinalizers = streamFailure.createStreamFailureFinalizers({
++    r9,
+     isFailureCompletionRecorded: () => streamFailureCompletionRecorded,
+     isStreamCompletionRecorded: () => streamCompletionRecorded,
+     onStreamComplete,
+diff --git a/open-sse/services/accountFallback.ts b/open-sse/services/accountFallback.ts
+index aeef74504f0c6b7bd65cff476479bad1795440bd..f833d1780684b6a3b076eefd317764a8d9b4f142 100644
+--- a/open-sse/services/accountFallback.ts
++++ b/open-sse/services/accountFallback.ts
+@@ -1003,6 +1003,29 @@ export function clearModelLock(
+   );
+ }
+ 
++
++/**
++ * A successful response may belong to a request admitted before a later overload.
++ * It is not proof that an active upstream-directed Codex cooldown has expired.
++ * Keep the explicit clearing API and other providers/reasons unchanged.
++ */
++export function clearModelLockAfterSuccess(
++  provider: string,
++  connectionId: string,
++  model: string | null | undefined
++): boolean {
++  if (!model) return false;
++  const canonicalProvider = getCanonicalLockProvider(provider);
++  if (canonicalProvider === "codex") {
++    const key = buildExactKey(canonicalProvider, connectionId, model);
++    const entry = modelLockouts.get(key);
++    if (entry?.reason === "server_is_overloaded" && entry.until > Date.now()) {
++      return false;
++    }
++  }
++  return clearModelLock(provider, connectionId, model);
++}
++
+ function isPassthroughCreditScope(provider: string | null | undefined): boolean {
+   const canonicalId = resolveProviderId(provider ?? "");
+   return isCompatibleProvider(canonicalId) || isRegistryPassthroughProvider(canonicalId);
+diff --git a/open-sse/services/localAdmissionPressure.ts b/open-sse/services/localAdmissionPressure.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..889d5906bc4bb45cc1bc5e13781a3b86822f0073
+--- /dev/null
++++ b/open-sse/services/localAdmissionPressure.ts
+@@ -0,0 +1,67 @@
++import {
++  buildAccountSemaphoreKey,
++  type AccountSemaphoreStatsEntry,
++} from "./accountSemaphore.ts";
++
++interface PressureCandidate {
++  id: string;
++  maxConcurrent: number | null;
++  rateLimitMaxConcurrent?: number | null;
++  modelConcurrency?: Record<string, number> | null;
++}
++
++/**
++ * Return the lowest-pressure subset of an already eligible candidate pool.
++ * A null result retains the existing routing strategy unchanged. Never add a
++ * connection, mutate gates, modify limits, or interpret upstream eligibility.
++ * Only explicit, ordinary account caps are supported by this first version.
++ */
++export function narrowByLocalAdmissionPressure(
++  provider: string,
++  candidates: readonly PressureCandidate[],
++  stats: Readonly<Record<string, AccountSemaphoreStatsEntry>>,
++  outstanding: ReadonlyMap<string, number>,
++  now = Date.now()
++): Set<string> | null {
++  if (provider !== "codex" || candidates.length < 2) return null;
++  let best = Infinity;
++  const chosen = new Set<string>();
++  for (const candidate of candidates) {
++    const cap = candidate.maxConcurrent;
++    // Unknown/different gate semantics must not change legacy selection.
++    if (
++      typeof cap !== "number" ||
++      !Number.isInteger(cap) ||
++      cap < 1 ||
++      (candidate.rateLimitMaxConcurrent ?? 0) > 0 ||
++      Object.keys(candidate.modelConcurrency ?? {}).length > 0
++    ) {
++      return null;
++    }
++    const gate = stats[buildAccountSemaphoreKey({ provider, accountKey: candidate.id })];
++    if (
++      gate &&
++      (gate.maxConcurrency !== cap ||
++        (gate.blockedUntil !== null && !(Date.parse(gate.blockedUntil) <= now)))
++    ) {
++      return null;
++    }
++    // OAuth occupancy includes requests selected but not yet admitted, as well as
++    // active/queued work. Use max, not sum, to avoid counting overlapping work twice.
++    const load = Math.max(
++      (gate?.running ?? 0) + (gate?.queued ?? 0),
++      outstanding.get(candidate.id) ?? 0
++    );
++    if (!Number.isFinite(load) || load < 0) return null;
++    const score = load / cap;
++    if (score < best) {
++      best = score;
++      chosen.clear();
++      chosen.add(candidate.id);
++    } else if (score === best) {
++      chosen.add(candidate.id);
++    }
++  }
++  // Preserve the existing strategy (including tie breaks) when equally loaded.
++  return chosen.size > 0 && chosen.size < candidates.length ? chosen : null;
++}
+diff --git a/open-sse/services/oauthSessionOccupancy.ts b/open-sse/services/oauthSessionOccupancy.ts
+index e9d48386c861750dcb1a45d9e92cc74153544e5b..5d0e03d32dccb6b02cb9665b86bf3b8f1bcadb36 100644
+--- a/open-sse/services/oauthSessionOccupancy.ts
++++ b/open-sse/services/oauthSessionOccupancy.ts
+@@ -32,6 +32,18 @@ export function getForeignOAuthSessionCount(
+   return count;
+ }
+ 
++/** Advisory snapshot of outstanding request counts, including same-session requests. */
++export function getOAuthRequestCounts(now = Date.now()): Map<string, number> {
++  prune(now);
++  const counts = new Map<string, number>();
++  for (const [connectionId, sessions] of occupancy) {
++    let count = 0;
++    for (const lease of sessions.values()) count += lease.requests;
++    counts.set(connectionId, count);
++  }
++  return counts;
++}
++
+ export function getOAuthSessionAvailability(
+   connectionId: string | null | undefined,
+   sessionKey: string | null | undefined,
+diff --git a/open-sse/utils/codexR9Trace.ts b/open-sse/utils/codexR9Trace.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b86d0cdb79d32c0cc02822058131700a93096f5a
+--- /dev/null
++++ b/open-sse/utils/codexR9Trace.ts
+@@ -0,0 +1,214 @@
++/** R9: bounded, opt-in, key-scoped metadata-only request timing. No I/O other than logs. */
++import { AsyncLocalStorage } from "node:async_hooks";
++import { createHash } from "node:crypto";
++
++const MAX_EVENTS = 96;
++const MAX_CANDIDATES = 24;
++const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
++const KNOWN_CODES = new Set([
++  "server_error", "server_is_overloaded", "model_unavailable", "model_not_found",
++  "model_capacity", "service_unavailable", "upstream_error", "upstream_429",
++  "upstream_401", "rate_limit_exceeded", "route_rate_limit_exceeded", "usage_limit_reached",
++  "insufficient_quota", "invalid_value", "invalid_request_error", "authentication_error",
++  "invalidated_token", "invalid_api_key", "invalid_grant", "invalid_token",
++  "client_disconnected", "upstream_499", "stream_error", "stream_closed",
++  "stream_disconnected", "stream_readiness_timeout", "stream_active_timeout", "empty_stream",
++  "empty_turn", "upstream_timeout", "proxy_unreachable", "timeout", "timeouterror",
++  "aborterror", "abort_err", "semaphore_timeout", "semaphore_queue_full",
++  "rate_limit_queue_timeout", "rate_limit_queue_wedged", "request_scoped_upstream_timeout",
++  "codex_reasoning_replay_rejected", "api_error", "overloaded_error", "rate_limit_error",
++  "stream_early_eof", "stream_timeout", "empty_content", "stream_empty_content",
++  "stream_failure", "bad_request", "misalignment_policy_violation", "content_policy_violation",
++  "provider_safety_rejection", "server_overloaded", "network_error", "econnreset", "etimedout",
++  "permission_error", "internal_server_error", "invalid_request", "upstream_failure",
++]);
++const FILTER_REASONS = new Set([
++  "excluded", "freePlan", "modelExcluded", "codexPlanIneligible", "modelNotAdvertised",
++  "rateLimited", "terminalStatus", "codexScopeLimited", "modelLocked", "available",
++  "peakHourProtected", "quotaPolicy", "quotaExhausted", "creditHeldBack", "leaseFiltered",
++  "eligible", "other",
++]);
++
++type Root = {
++  key: string;
++  correlation: string | null;
++  start: number;
++  wall: number;
++  active: boolean;
++  seq: number;
++  executions: number;
++  sends: number;
++};
++export type R9Scope = { root: Root; execution?: number; model?: string; account?: string };
++const SLOT = Symbol.for("omniroute.codexR9Trace.v1");
++const globalStore = globalThis as typeof globalThis & { [SLOT]?: AsyncLocalStorage<R9Scope> };
++const storage = (globalStore[SLOT] ??= new AsyncLocalStorage<R9Scope>());
++
++type Fields = {
++  model?: unknown;
++  account?: unknown;
++  status?: unknown;
++  code?: unknown;
++  type?: unknown;
++  durationMs?: unknown;
++  retryMs?: unknown;
++  count?: unknown;
++  retained?: unknown;
++  excluded?: unknown;
++  outcome?: "selected" | "none" | "rate_limited" | "expired" | "lease" | "success" | "failure" | "timeout" | "eof" | "read_error" | "model_unavailable" | "transient" | "passthrough" | "deduplicated";
++  httpSend?: number;
++  httpAttemptId?: unknown;
++  outputEmitted?: unknown;
++  retryAdvice?: unknown;
++  providerEvents?: unknown;
++  upstreamFailure?: unknown;
++  firstOutputMs?: unknown;
++  firstForwardMs?: unknown;
++  candidates?: Iterable<readonly [string, string]>;
++};
++
++function safeId(value: unknown): string | null {
++  if (typeof value !== "string") return null;
++  if (UUID.test(value) || /^req_\d{1,16}_\d{1,12}$/.test(value)) return value;
++  // Never log arbitrary caller-supplied IDs verbatim.
++  return `hash_${createHash("sha256").update(value).digest("hex").slice(0, 16)}`;
++}
++function accountId(value: unknown): string | null {
++  return typeof value === "string" && UUID.test(value) ? value.slice(0, 8) : null;
++}
++function safeModel(value: unknown): string | null {
++  // Only familiar Codex model identifiers; other names may be operator-defined aliases.
++  return typeof value === "string" && /^(?:gpt-[0-9][a-z0-9.-]{0,48}|codex-[a-z0-9.-]{1,48})$/i.test(value)
++    ? value : null;
++}
++function safeCode(value: unknown): string | null {
++  if (typeof value !== "string" || !value) return null;
++  const normalized = value.toLowerCase();
++  return KNOWN_CODES.has(normalized) ? normalized : "other";
++}
++export function r9ErrorCode(error: unknown): unknown {
++  try {
++    if (typeof error !== "object" || error === null) return undefined;
++    const e = error as { code?: unknown; name?: unknown };
++    return e.code ?? e.name;
++  } catch {
++    return undefined;
++  }
++}
++function numeric(value: unknown): number | null {
++  return typeof value === "number" && Number.isFinite(value) && value >= 0
++    ? Math.round(value * 1000) / 1000 : null;
++}
++
++/** Scope starts at chat handler entry, not the public ingress. Off unless both flags are set. */
++export function runWithR9Request<T extends { status: number }>(fn: () => Promise<T>): Promise<T> {
++  const key = process.env.OMNIROUTE_R9_TRACE_API_KEY_ID;
++  if (process.env.OMNIROUTE_R9_TRACE !== "1" || !key) return fn();
++  const root: Root = {
++    key, correlation: null, start: performance.now(), wall: Date.now(),
++    active: false, seq: 0, executions: 0, sends: 0,
++  };
++  const scope: R9Scope = { root };
++  return storage.run(scope, async () => {
++    try {
++      const response = await fn();
++      markR9(scope, "handler_response_returned", { status: response.status });
++      return response;
++    } catch (error) {
++      markR9(scope, "handler_threw", { outcome: "failure" });
++      throw error;
++    }
++  });
++}
++
++export function bindR9Correlation(id: string): void {
++  const scope = storage.getStore();
++  if (scope) scope.root.correlation = safeId(id);
++}
++
++/** Only direct, authorized Codex dispatches for the configured key activate the trace. */
++export function activateR9Codex(provider: string, keyId: unknown, model: unknown): void {
++  const scope = storage.getStore();
++  if (!scope || provider !== "codex" || keyId !== scope.root.key || !scope.root.correlation) return;
++  if (!scope.root.active) {
++    scope.root.active = true;
++    markR9(scope, "handler_received", {}, scope.root.start);
++  }
++  markR9(scope, "model_resolved", { model });
++}
++
++/** Capture explicitly before installing stream callbacks; callback ALS may differ. */
++export function captureR9(provider?: unknown): R9Scope | undefined {
++  if (provider !== undefined && provider !== "codex") return undefined;
++  const scope = storage.getStore();
++  return scope?.root.active ? scope : undefined;
++}
++
++export function newR9Execution(provider: unknown, model: unknown, account: unknown, parent?: R9Scope): R9Scope | undefined {
++  if (provider !== "codex") return undefined;
++  const scope = parent ?? captureR9(provider);
++  if (!scope) return undefined;
++  return {
++    root: scope.root,
++    execution: ++scope.root.executions,
++    model: safeModel(model) ?? undefined,
++    account: accountId(account) ?? undefined,
++  };
++}
++
++export function runWithR9Execution<T>(scope: R9Scope | undefined, fn: () => T): T {
++  return scope ? storage.run(scope, fn) : fn();
++}
++
++export function nextR9HttpSend(scope: R9Scope | undefined): number | undefined {
++  return scope ? ++scope.root.sends : undefined;
++}
++
++/** Fixed schema; no prompt, body, arbitrary message, headers, token or session identifier. */
++export function markR9(scope: R9Scope | undefined, stage: string, fields: Fields = {}, at?: number): void {
++  if (!scope?.root.active) return;
++  at ??= performance.now();
++  const root = scope.root;
++  // Keep one slot for a truncation notice, even if a pathological retry loop emits many events.
++  if (root.seq >= MAX_EVENTS) return;
++  try {
++    const seq = ++root.seq;
++    const common = {
++      version: 1, correlation_id: root.correlation, seq,
++      at: new Date(root.wall + at - root.start).toISOString(),
++      elapsed_ms: numeric(Math.max(0, at - root.start)),
++    };
++    if (seq === MAX_EVENTS) {
++      console.info(`[R9] ${JSON.stringify({ ...common, stage: "trace_truncated" })}`);
++      return;
++    }
++    const candidates: { account: string | null; reason: string }[] = [];
++    if (fields.candidates) {
++      for (const [id, reason] of fields.candidates) {
++        if (candidates.length >= MAX_CANDIDATES) break;
++        candidates.push({ account: accountId(id), reason: FILTER_REASONS.has(reason) ? reason : "other" });
++      }
++    }
++    const event = {
++      ...common, stage,
++      execution: scope.execution,
++      model: safeModel(fields.model) ?? scope.model,
++      account: accountId(fields.account) ?? scope.account,
++      status: numeric(fields.status), code: safeCode(fields.code), type: safeCode(fields.type),
++      duration_ms: numeric(fields.durationMs), retry_ms: numeric(fields.retryMs),
++      count: numeric(fields.count), retained: numeric(fields.retained), excluded: numeric(fields.excluded),
++      outcome: fields.outcome,
++      http_send: numeric(fields.httpSend), http_attempt_id: safeId(fields.httpAttemptId),
++      output_emitted: typeof fields.outputEmitted === "boolean" ? fields.outputEmitted : null,
++      retry_advice: typeof fields.retryAdvice === "boolean" ? fields.retryAdvice : null,
++      provider_events: numeric(fields.providerEvents),
++      upstream_failure: typeof fields.upstreamFailure === "boolean" ? fields.upstreamFailure : null,
++      first_output_ms: numeric(fields.firstOutputMs), first_forward_ms: numeric(fields.firstForwardMs),
++      candidates: fields.candidates ? candidates : undefined,
++    };
++    // Keep zero and false, omit absent values. Log only structured metadata.
++    console.info(`[R9] ${JSON.stringify(event, (_key, value) => value === null ? undefined : value)}`);
++  } catch {
++    // Instrumentation must not interfere with request processing.
++  }
++}
+diff --git a/open-sse/utils/earlyStreamKeepalive.ts b/open-sse/utils/earlyStreamKeepalive.ts
+index a18c1955d6e0af2319cce45494c0f1ecb50d3252..cc4b88942d39f87ade6811f26d8b777d5035ff9d 100644
+--- a/open-sse/utils/earlyStreamKeepalive.ts
++++ b/open-sse/utils/earlyStreamKeepalive.ts
+@@ -1,3 +1,4 @@
++import { readOverloadRetryHeaders } from "./overloadRetryHeaders.ts";
+ /**
+  * @file earlyStreamKeepalive.ts
+  * @description Early SSE keepalive wrapper so short idle-read clients stay connected
+@@ -142,7 +143,11 @@ function readRetryAfterSeconds(headers: Headers): number | null {
+  */
+ function buildResponsesErrorDataLine(
+   text: string,
+-  meta: { status: number; retryAfterSeconds: number | null }
++  meta: {
++    status: number;
++    retryAfterSeconds: number | null;
++    headers: Headers;
++  }
+ ): string {
+   const trimmed = text.trim();
+   let parsed: Record<string, unknown> | null = null;
+@@ -171,10 +176,19 @@ function buildResponsesErrorDataLine(
+   // carry them in-band so clients can still tell permanent from transient failures.
+   // `error_type` (not `type`): top-level `type` is the Responses event discriminator.
+   const errorType = typeof errorObj?.type === "string" && errorObj.type ? errorObj.type : null;
++  const isOverload = code === "server_is_overloaded";
++  const retryHeaders = isOverload
++    ? readOverloadRetryHeaders(
++        errorObj?.headers,
++        parsed?.headers,
++        Object.fromEntries(meta.headers.entries())
++      )
++    : undefined;
++
+   const statusFields = {
+     status_code: meta.status,
+     ...(errorType ? { error_type: errorType } : {}),
+-    ...(meta.retryAfterSeconds !== null ? { retry_after_seconds: meta.retryAfterSeconds } : {}),
++    ...(meta.retryAfterSeconds !== null && (!isOverload || retryHeaders) ? { retry_after_seconds: meta.retryAfterSeconds } : {}),
+   };
+   const extras =
+     parsed && typeof parsed.diagnostics === "object" && parsed.diagnostics !== null
+@@ -213,6 +227,7 @@ function buildResponsesErrorDataLine(
+     error: {
+       type: errorType || "stream_error",
+       code: code || errorType || "stream_error",
++      ...(retryHeaders ? { headers: retryHeaders } : {}),
+       message,
+       param,
+     },
+@@ -756,6 +771,7 @@ export async function withEarlyStreamKeepalive(
+                 ? buildResponsesErrorDataLine(text, {
+                     status: response.status,
+                     retryAfterSeconds: readRetryAfterSeconds(response.headers),
++                    headers: response.headers,
+                   })
+                 : text.trim() ||
+                   JSON.stringify({ error: { message: "stream_error", type: "stream_error" } });
+diff --git a/open-sse/utils/error.ts b/open-sse/utils/error.ts
+index 1d79ab33ec8b60b47bcfc86903e0837e5ca864c9..4ce3d70ae4d4359a2a09d8f0e5ffa6384f094d86 100644
+--- a/open-sse/utils/error.ts
++++ b/open-sse/utils/error.ts
+@@ -20,6 +20,7 @@ import {
+   cancelNonStreamingReader,
+   getMaxNonStreamingResponseBytes,
+ } from "./responseBodyCap.ts";
++import { isLocalAdmissionCode } from "./localAdmissionRetry.ts";
+ 
+ import {
+   isSafePublicErrorIdentifier,
+@@ -687,6 +688,9 @@ export function createErrorResult(
+   const body = buildErrorBody(statusCode, message, upstreamDetails, {
+     code: errorCode,
+     type: errorType,
++    ...(isLocalAdmissionCode(errorCode) && retryAfterMs && retryAfterMs > 0
++      ? { retryAfter: new Date(Date.now() + retryAfterMs) }
++      : {}),
+   });
+ 
+   const result: {
+diff --git a/open-sse/utils/errorSanitization.ts b/open-sse/utils/errorSanitization.ts
+index 06f1f73e0f6e611b8b5b07fc0805462eee1e495b..97ae9c1ccddd1625acf07c89a37b1e6aaf4de916 100644
+--- a/open-sse/utils/errorSanitization.ts
++++ b/open-sse/utils/errorSanitization.ts
+@@ -784,6 +784,7 @@ const SAFE_UPSTREAM_ERROR_IDENTIFIERS = new Set([
+   "rate_limit_error",
+   "rate_limit_exceeded",
+   "server_error",
++  "server_is_overloaded",
+   "upstream_error",
+   "upstream_timeout",
+ ]);
+diff --git a/open-sse/utils/localAdmissionRetry.ts b/open-sse/utils/localAdmissionRetry.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea4e45c91061ff2b43d5461e9ebe80bf63d41644
+--- /dev/null
++++ b/open-sse/utils/localAdmissionRetry.ts
+@@ -0,0 +1,39 @@
++/**
++ * Bounded retry guidance for process-local admission failures.
++ *
++ * The delay is deliberately short and jittered: a local slot may free quickly,
++ * while a fixed value would make a burst of clients wake together. This helper
++ * never reads or changes provider cooldown state.
++ */
++export const LOCAL_ADMISSION_RETRY_MIN_SECONDS = 2;
++export const LOCAL_ADMISSION_RETRY_MAX_SECONDS = 5;
++
++export type LocalAdmissionCode =
++  "SEMAPHORE_TIMEOUT" | "SEMAPHORE_QUEUE_FULL" | "semaphore_timeout" | "semaphore_queue_full";
++
++export function isLocalAdmissionCode(value: unknown): value is LocalAdmissionCode {
++  return (
++    value === "SEMAPHORE_TIMEOUT" ||
++    value === "SEMAPHORE_QUEUE_FULL" ||
++    value === "semaphore_timeout" ||
++    value === "semaphore_queue_full"
++  );
++}
++
++export function localAdmissionReason(code: unknown): string | undefined {
++  if (!isLocalAdmissionCode(code)) return undefined;
++  return String(code).toUpperCase() === "SEMAPHORE_TIMEOUT"
++    ? "semaphore_timeout"
++    : "semaphore_queue_full";
++}
++
++export function localAdmissionRetryAfterSeconds(random: () => number = Math.random): number {
++  const draw = random();
++  const unit = Number.isFinite(draw) ? Math.min(Math.max(draw, 0), 1) : 0;
++  const span = LOCAL_ADMISSION_RETRY_MAX_SECONDS - LOCAL_ADMISSION_RETRY_MIN_SECONDS + 1;
++  return LOCAL_ADMISSION_RETRY_MIN_SECONDS + Math.min(Math.floor(unit * span), span - 1);
++}
++
++export function localAdmissionRetryAfterMs(random: () => number = Math.random): number {
++  return localAdmissionRetryAfterSeconds(random) * 1000;
++}
+diff --git a/open-sse/utils/overloadRetryHeaders.ts b/open-sse/utils/overloadRetryHeaders.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a755f0f22e9044d2d3505619808e586c2284451
+--- /dev/null
++++ b/open-sse/utils/overloadRetryHeaders.ts
+@@ -0,0 +1,37 @@
++function asRecord(value: unknown): Record<string, unknown> {
++  return value && typeof value === "object" && !Array.isArray(value)
++    ? value as Record<string, unknown>
++    : {};
++}
++
++export function readOverloadRetryHeaders(
++  ...sources: unknown[]
++): Record<string, string> | undefined {
++  const entries = sources.flatMap(
++    (source) => Object.entries(asRecord(source))
++  );
++
++  // Explicit stop instructions take precedence.
++  if (entries.some(([key, value]) =>
++    key.toLowerCase() === "x-retry-metadata" &&
++    (typeof value !== "string" || /NO_MORE_RETRY/i.test(value))
++  )) return undefined;
++
++  for (const [key, value] of entries) {
++    if (key.toLowerCase() !== "retry-after") continue;
++    if (typeof value !== "string") continue;
++
++    const raw = value.trim();
++
++    const validSeconds = /^[0-9]{1,10}$/.test(raw);
++    const validDate =
++      /^[A-Za-z]{3}, .* GMT$/.test(raw) &&
++      Number.isFinite(Date.parse(raw));
++
++    if (validSeconds || validDate) {
++      return { "retry-after": raw };
++    }
++  }
++
++  return undefined;
++}
+diff --git a/open-sse/utils/providerHttpAttempts.ts b/open-sse/utils/providerHttpAttempts.ts
+index 40019eb832688ec55defd12ef5ebc92392969f00..bbb89117c41d0504f30e1aeefa4a6b7fce7c3e47 100644
+--- a/open-sse/utils/providerHttpAttempts.ts
++++ b/open-sse/utils/providerHttpAttempts.ts
+@@ -1,3 +1,4 @@
++import { captureR9, markR9, nextR9HttpSend, r9ErrorCode } from "./codexR9Trace.ts";
+ import {
+   currentHttpAttemptCollector,
+   isProviderRequestCaptureActive,
+@@ -154,8 +155,13 @@ export async function observeProviderHttpSend(
+   } catch {
+     /* logging is best effort */
+   }
++  const r9 = captureR9(metadata.provider);
++  const httpSend = nextR9HttpSend(r9);
++  const r9Started = r9 ? performance.now() : 0;
++  markR9(r9, "upstream_http_send", { model: metadata.model, account: metadata.connectionId, httpSend, httpAttemptId: ref?.record.id });
+   try {
+     const response = await send();
++    if (r9) markR9(r9, "upstream_http_headers", { model: metadata.model, account: metadata.connectionId, httpSend, httpAttemptId: ref?.record.id, status: response.status, durationMs: performance.now() - r9Started });
+     try {
+       if (ref && isProviderRequestCaptureActive()) collector?.complete(ref, response);
+     } catch {
+@@ -163,6 +169,7 @@ export async function observeProviderHttpSend(
+     }
+     return response;
+   } catch (error) {
++    if (r9) markR9(r9, "upstream_http_transport_error", { model: metadata.model, account: metadata.connectionId, httpSend, httpAttemptId: ref?.record.id, durationMs: performance.now() - r9Started, code: r9ErrorCode(error) });
+     try {
+       if (ref && isProviderRequestCaptureActive()) collector?.complete(ref, null);
+     } catch {
+diff --git a/open-sse/utils/stream.ts b/open-sse/utils/stream.ts
+index 9959cdfb05580010bda1073b6474ddadeb2ed673..a9f1f5e3ee01e591b211514f5387c468fed9452d 100644
+--- a/open-sse/utils/stream.ts
++++ b/open-sse/utils/stream.ts
+@@ -1,3 +1,4 @@
++import { captureR9 } from "./codexR9Trace.ts";
+ import { translateResponse, initState } from "../translator/index.ts";
+ import { FORMATS } from "../translator/formats.ts";
+ import { appendRequestLog } from "@/lib/usageDb";
+@@ -887,7 +888,8 @@ export function createSSEStream(options: StreamOptions = {}) {
+   // latency (NOT token-level) — see streamTiming.ts.
+   // #16927 opt-in: keep probing for late visible output past the first 64 chunks (fail
+   // closed: any flag-resolution error keeps the release 64-chunk window).
+-  const timing: StreamTiming = createStreamTiming({ probeLateOutput: isLateOutputProbeEnabled() });
++  const r9 = captureR9(provider);
++  const timing: StreamTiming = createStreamTiming({ probeLateOutput: isLateOutputProbeEnabled(), r9 });
+ 
+   // Drop internal commentary-phase Responses output before forwarding (#6199).
+   // Explicit option wins; otherwise read the feature flag (default on) — resolved once per stream.
+@@ -1528,6 +1530,7 @@ export function createSSEStream(options: StreamOptions = {}) {
+   };
+ 
+   const abortStreamFailureRaw = createStreamFailureAborter({
++    r9,
+     onFailure,
+     onComplete,
+     attachFailureSnapshot: () => buildStreamFailureSnapshot(providerPayloadCollector),
+diff --git a/open-sse/utils/streamErrorFormat.ts b/open-sse/utils/streamErrorFormat.ts
+index 223dcefb9f7eb77649fc02900c4b9c16935a15ae..ee6b76ba5a63af6f52bf84d9b0b40158771efe30 100644
+--- a/open-sse/utils/streamErrorFormat.ts
++++ b/open-sse/utils/streamErrorFormat.ts
+@@ -1,3 +1,4 @@
++import { readOverloadRetryHeaders } from "./overloadRetryHeaders.ts";
+ import { FORMATS } from "../translator/formats.ts";
+ import { isContentPolicyRefusal } from "./contentPolicyError.ts";
+ import { buildErrorBody, sanitizeErrorMessage } from "./error.ts";
+@@ -24,6 +25,7 @@ export type StreamFailurePayload = {
+   message: string;
+   code?: string;
+   type?: string;
++  retryHeaders?: Record<string, string>;
+   /** The stream had already forwarded text/reasoning/tool output to the client. */
+   outputEmitted?: boolean;
+   streamSnapshot?: StreamFailureSnapshot;
+@@ -51,7 +53,9 @@ export function projectCompletedStreamError(
+     type: failure.type ?? "server_error",
+     // PROVIDER_SAFETY_STOPS_TERMINAL (#17049) keeps the upstream code; off, the status is the code.
+     code:
+-      (isProviderSafetyStopsEnabled() ? failure.code : undefined) ?? String(failure.status ?? 502),
++      (isProviderSafetyStopsEnabled() ||
++        failure.code === "server_is_overloaded"
++        ? failure.code : undefined) ?? String(failure.status ?? 502),
+   }).error;
+ }
+ 
+@@ -247,6 +251,15 @@ export function normalizeStreamFailurePayload(payload: unknown): StreamFailurePa
+     status,
+     message,
+     code: safety?.code ?? code,
++    ...(!safety && code === "server_is_overloaded"
++      ? {
++          retryHeaders: readOverloadRetryHeaders(
++            error.headers,
++            record.headers,
++            response.headers
++          ),
++        }
++      : {}),
+     ...(safety ? { type: "invalid_request_error" } : type ? { type } : {}),
+     ...copyFailureSnapshot(record),
+   };
+@@ -295,10 +308,16 @@ export function projectStreamFailureEvent(payload: unknown): ProjectedStreamFail
+   const internalFailure = normalizeStreamFailurePayload(record);
+   if (!internalFailure) return null;
+ 
+-  const publicError = buildErrorBody(internalFailure.status, internalFailure.message, undefined, {
++  const normalizedPublicError = buildErrorBody(internalFailure.status, internalFailure.message, undefined, {
+     type: internalFailure.type ?? "server_error",
+     code: internalFailure.code ?? "stream_error",
+   }).error;
++  const publicError = {
++    ...normalizedPublicError,
++    ...(internalFailure.retryHeaders
++      ? { headers: internalFailure.retryHeaders }
++      : {}),
++  };
+   let publicPayload: JsonRecord;
+   if (isResponsesFailure) {
+     // Preserve protocol metadata and partial `output[].content[]` without passing output
+@@ -376,7 +395,12 @@ export function formatTranslatedStreamError(payload: unknown, sourceFormat?: str
+         created_at: Math.floor(Date.now() / 1000),
+         status: "failed",
+         background: false,
+-        error: errorBody.error,
++        error: {
++          ...errorBody.error,
++          ...(failure.retryHeaders
++            ? { headers: failure.retryHeaders }
++            : {}),
++        },
+         output: [],
+       },
+       // #14330: was hardcoded to 0 — see OPENAI_RESPONSES_ERROR_FRAME's comment in
+diff --git a/open-sse/utils/streamFailureBoundary.ts b/open-sse/utils/streamFailureBoundary.ts
+index f864170a8f79c7d9d957647248a04d7699686ed8..8910ba3cd64eea68526723cf29345f28d1332cb2 100644
+--- a/open-sse/utils/streamFailureBoundary.ts
++++ b/open-sse/utils/streamFailureBoundary.ts
+@@ -1,3 +1,4 @@
++import { markR9, type R9Scope } from "./codexR9Trace.ts";
+ import { buildErrorBody } from "./error.ts";
+ import type { StreamFailurePayload, StreamFailureSnapshot } from "./streamErrorFormat.ts";
+ import type { StreamTiming } from "./streamTiming.ts";
+@@ -16,6 +17,7 @@ type CompletePayload = {
+ };
+ 
+ type AborterContext = {
++  r9?: R9Scope;
+   onFailure?: ((payload: StreamFailurePayload) => boolean | void | Promise<void>) | null;
+   onComplete?: ((payload: CompletePayload) => void) | null;
+   attachFailureSnapshot?: () => StreamFailureSnapshot | undefined;
+@@ -30,6 +32,7 @@ type AborterContext = {
+ };
+ 
+ export function createStreamFailureAborter(context: AborterContext) {
++  const r9 = context.r9;
+   return (
+     controller: TransformStreamDefaultController<Uint8Array>,
+     failure: StreamFailurePayload,
+@@ -43,6 +46,7 @@ export function createStreamFailureAborter(context: AborterContext) {
+     } catch (error) {
+       console.debug("[STREAM] attach failure snapshot error:", error);
+     }
++    markR9(r9, "stream_failure_boundary", { model: context.model, status: failure.status, code: failure.code, type: failure.type, outputEmitted: failure.outputEmitted, retryAdvice: Boolean(failure.retryHeaders), providerEvents: failure.streamSnapshot?.providerEventCount });
+     if (context.onFailure) {
+       try {
+         handled = context.onFailure(failure) === true;
+@@ -52,13 +56,33 @@ export function createStreamFailureAborter(context: AborterContext) {
+     }
+     let safeMessage = publicMessage || "Upstream failure";
+     if (options.notifyComplete && context.onComplete) {
+-      const body = buildErrorBody(failure.status, failure.message);
++      const base = buildErrorBody(failure.status, failure.message);
++      const body = failure.code === "server_is_overloaded"
++        ? {
++            ...base,
++            error: {
++              ...base.error,
++              code: "server_is_overloaded",
++              ...(failure.retryHeaders
++                ? { headers: failure.retryHeaders }
++                : {}),
++            },
++          }
++        : base;
+       safeMessage = body.error.message;
+       try {
+         context.onComplete({
+           status: failure.status,
+           usage: context.getUsage(),
+-          responseBody: body,
++          responseBody: failure.code === "server_is_overloaded"
++            ? {
++                ...body,
++                diagnostics: {
++                  output_emitted: failure.outputEmitted ?? null,
++                  retry_advice_present: Boolean(failure.retryHeaders),
++                },
++              }
++            : body,
+           ttft: context.timing.ttftMs(),
+           itlMs: context.timing.avgItlMs(),
+           interrupted: context.timing.interrupted,
+diff --git a/open-sse/utils/streamFailureFinalization.ts b/open-sse/utils/streamFailureFinalization.ts
+index 30b051c1cab410f35a29a2a14a3f50ff8a99dc7f..c4fa621efd4037b5575aac909931bf17570b3239 100644
+--- a/open-sse/utils/streamFailureFinalization.ts
++++ b/open-sse/utils/streamFailureFinalization.ts
+@@ -1,3 +1,5 @@
++import { markR9, type R9Scope } from "./codexR9Trace.ts";
++import { readOverloadRetryHeaders } from "./overloadRetryHeaders.ts";
+ import {
+   finalizeMostRecentPendingRequest,
+   finalizePendingRequestById,
+@@ -273,6 +275,7 @@ export function finalizeStreamRequestLog({
+ }
+ 
+ export function createStreamFailureFinalizers({
++  r9,
+   isFailureCompletionRecorded,
+   isStreamCompletionRecorded = () => false,
+   onStreamComplete,
+@@ -281,6 +284,7 @@ export function createStreamFailureFinalizers({
+   hasEmittedOutput = () => false,
+   readPartialUsage = () => null,
+ }: {
++  r9?: R9Scope;
+   isFailureCompletionRecorded: () => boolean;
+   isStreamCompletionRecorded?: () => boolean;
+   onStreamComplete: (payload: StreamCompletionPayload) => void;
+@@ -309,17 +313,55 @@ export function createStreamFailureFinalizers({
+     const partialUsage = readPartialUsageSafely();
+ 
+     const status = failure.status || HTTP_STATUS.BAD_GATEWAY;
++    markR9(r9, "stream_failure_finalizing", { status, code: failure.code, type: failure.type, retryAdvice: Boolean(failure.retryHeaders), outputEmitted: failure.outputEmitted, providerEvents: failure.streamSnapshot?.providerEventCount });
+     const message = failure.message || "Upstream stream error";
+     const classification =
+       failure.code || failure.type ? { code: failure.code, type: failure.type } : undefined;
+-    const errorBody = buildErrorBody(status, message, undefined, classification);
++    const baseErrorBody = buildErrorBody(status, message, undefined, classification);
++    const isOverload = failure.code === "server_is_overloaded";
++
++    const retryHeaders = isOverload
++      ? readOverloadRetryHeaders(failure.retryHeaders)
++      : undefined;
++
++    const errorBody = {
++      ...baseErrorBody,
++      error: {
++        ...baseErrorBody.error,
++        ...(retryHeaders ? { headers: retryHeaders } : {}),
++      },
++    };
++
++    let outputEmitted: boolean | null = failure.outputEmitted ?? null;
++
++    if (isOverload && outputEmitted === null) {
++      try {
++        outputEmitted = hasEmittedOutput();
++      } catch {
++        outputEmitted = null;
++      }
++    }
++
++    const diagnostics = isOverload
++      ? {
++          failure_finalizer: "streamFailureFinalization",
++          output_emitted: outputEmitted,
++          retry_advice_present: Boolean(retryHeaders),
++          provider_event_count: readFailureEventCount(failure),
++        }
++      : undefined;
+     const projectedCode = errorBody.error.code || String(status);
+     if (!isFailureCompletionRecorded()) {
+       onStreamComplete({
+         status,
+         usage: null,
+-        responseBody: errorBody,
+-        providerPayload: buildFailureProviderPayload(errorBody, failure),
++        responseBody: diagnostics
++          ? { ...errorBody, diagnostics }
++          : errorBody,
++        providerPayload: {
++          ...buildFailureProviderPayload(errorBody, failure),
++          ...(diagnostics ? { diagnostics } : {}),
++        },
+         clientPayload: errorBody,
+         error: message,
+         errorCode: projectedCode,
+diff --git a/open-sse/utils/streamReadiness.ts b/open-sse/utils/streamReadiness.ts
+index 19855d94f57f9dc51a3f1ef3e5a050f29987d410..56b139b5459b36ac6077ce90f9289f6e44105b26 100644
+--- a/open-sse/utils/streamReadiness.ts
++++ b/open-sse/utils/streamReadiness.ts
+@@ -1,3 +1,4 @@
++import { captureR9, markR9, type R9Scope } from "./codexR9Trace.ts";
+ import {
+   getEmptyTurnDiagnostics,
+   hasTrustedEmptyTurn,
+@@ -602,6 +603,9 @@ export function createStreamContentWatcher(
+ }
+ 
+ type StreamReadinessSignalState = {
++  r9?: R9Scope;
++  r9ErrorObserved?: boolean;
++  r9SignalObserved?: boolean;
+   currentEvent: string;
+   dataLines: string[];
+   pendingLine: string;
+@@ -652,6 +656,20 @@ function processStreamReadinessEvent(state: StreamReadinessSignalState): boolean
+ 
+   try {
+     const payload: unknown = JSON.parse(data);
++    if (state.r9 && !state.r9ErrorObserved && isRecord(payload)) {
++      const nested = isRecord(payload.response) ? payload.response : null;
++      const structured = isRecord(payload.error)
++        ? payload.error
++        : isRecord(nested?.error) ? nested.error : null;
++      if (structured || payload.type === "response.failed" || payload.type === "error") {
++        state.r9ErrorObserved = true;
++        markR9(state.r9, "readiness_error_frame", {
++          status: structured?.status_code ?? structured?.status ?? nested?.status_code,
++          code: structured?.code, type: structured?.type, upstreamFailure: true,
++          retryAdvice: isRecord(structured?.headers) && "retry-after" in structured.headers,
++        });
++      }
++    }
+     // Cursor emits classified terminal failures as chat chunks (with choices).
+     // Consume them at the existing pre-handoff boundary, not as readiness/success.
+     // Stop at the same first event as before; never probe a healthy stream ahead.
+@@ -662,7 +680,12 @@ function processStreamReadinessEvent(state: StreamReadinessSignalState): boolean
+     if (!state.upstreamDiagnostic && isRecord(payload) && isErrorOnlyStructuredPayload(payload)) {
+       recordErrorOnlyFrame(state, payload);
+     }
+-    return hasNonPingStructuredPayload(payload, eventType);
++    const ready = hasNonPingStructuredPayload(payload, eventType);
++    if (ready && state.r9 && !state.r9SignalObserved) {
++      state.r9SignalObserved = true;
++      markR9(state.r9, "readiness_signal_detected");
++    }
++    return ready;
+   } catch {
+     // A non-JSON payload under data: (a proxy error page, a raw log line, a
+     // truncated fragment) is not a readiness signal. The previous non-empty
+@@ -917,7 +940,9 @@ export async function ensureStreamReadiness(
+   const reader = response.body.getReader();
+   const chunks: Uint8Array[] = [];
+   const decoder = new TextDecoder();
++  const r9 = captureR9(options.provider);
+   const readinessState: StreamReadinessSignalState = {
++    r9,
+     currentEvent: "",
+     dataLines: [],
+     pendingLine: "",
+@@ -1211,6 +1236,7 @@ export async function ensureStreamReadiness(
+ 
+       if (!readResult.value) continue;
+       chunks.push(readResult.value);
++      if (r9 && lastChunkAt === null) markR9(r9, "readiness_first_bytes");
+       lastChunkAt = Date.now();
+       const decodedChunk = decoder.decode(readResult.value, { stream: true });
+       bufferedBytes += readResult.value.byteLength;
+diff --git a/open-sse/utils/streamTiming.ts b/open-sse/utils/streamTiming.ts
+index 42aef0f7140a14aa8542f43ceaf63fb35d1eafc7..8b69d9b626b7a856dbdacd5c5f7f9c5941207e0d 100644
+--- a/open-sse/utils/streamTiming.ts
++++ b/open-sse/utils/streamTiming.ts
+@@ -1,3 +1,4 @@
++import { markR9, type R9Scope } from "./codexR9Trace.ts";
+ /**
+  * Canonical streaming timing instrumentation (TTFT / ITL / interruption).
+  *
+@@ -131,6 +132,7 @@ export interface StreamTimingOptions {
+    * MAX_OUTPUT_PROBES chunks keep parsing one forwarded chunk out of OUTPUT_PROBE_STRIDE.
+    */
+   probeLateOutput?: boolean;
++  r9?: R9Scope;
+ }
+ 
+ type SkippedChunk = { bytes: Uint8Array; at: number };
+@@ -158,11 +160,17 @@ export function createStreamTiming(options: StreamTimingOptions = {}): StreamTim
+     forwardedChunks: 0,
+     interrupted: false,
+     markByte() {
+-      if (this.firstByteAt === null) this.firstByteAt = performance.now();
++      if (this.firstByteAt === null) {
++        this.firstByteAt = performance.now();
++        if (options.r9) markR9(options.r9, "sse_transform_first_bytes", {}, this.firstByteAt);
++      }
+     },
+     markForward() {
+       const now = performance.now();
+-      if (this.firstForwardAt === null) this.firstForwardAt = now;
++      if (this.firstForwardAt === null) {
++        this.firstForwardAt = now;
++        if (options.r9) markR9(options.r9, "sse_first_chunk_enqueued", {}, now);
++      }
+       if (this.lastForwardAt !== null && this.interChunkGaps.length < MAX_INTER_CHUNK_GAPS) {
+         this.interChunkGaps.push(now - this.lastForwardAt);
+       }
+@@ -170,7 +178,10 @@ export function createStreamTiming(options: StreamTimingOptions = {}): StreamTim
+       this.forwardedChunks += 1;
+     },
+     markOutput() {
+-      if (this.firstOutputAt === null) this.firstOutputAt = performance.now();
++      if (this.firstOutputAt === null) {
++        this.firstOutputAt = performance.now();
++        if (options.r9) markR9(options.r9, "sse_first_output_enqueued", {}, this.firstOutputAt);
++      }
+     },
+     observeOutput(bytes) {
+       if (this.firstOutputAt !== null) return;
+@@ -194,6 +205,7 @@ export function createStreamTiming(options: StreamTimingOptions = {}): StreamTim
+       const earliest = skippedSinceProbe.find((chunk) => carriesOutput(chunk.bytes));
+       skippedSinceProbe.length = 0;
+       this.firstOutputAt = earliest ? earliest.at : at;
++      if (options.r9) markR9(options.r9, "sse_first_output_enqueued", {}, this.firstOutputAt);
+     },
+     markInterrupted() {
+       this.interrupted = true;
+diff --git a/src/sse/handlers/chat.ts b/src/sse/handlers/chat.ts
+index 27fea6110b98019d909fb56f6b12472716824146..640409068f4cbd7470006164a95ece220d94ea5a 100644
+--- a/src/sse/handlers/chat.ts
++++ b/src/sse/handlers/chat.ts
+@@ -1,3 +1,4 @@
++import { activateR9Codex, bindR9Correlation, captureR9, markR9, runWithR9Request } from "@omniroute/open-sse/utils/codexR9Trace.ts";
+ import { hasQoderCallerTools } from "@omniroute/open-sse/services/qoderCapabilities";
+ import { getRequestedModelEndpointMismatch } from "@/lib/providerModels/modelEndpointGuard";
+ import { randomUUID } from "crypto";
+@@ -27,7 +28,7 @@ import {
+ import { resolveClientApiKey } from "../services/clientApiKeyResolver";
+ import {
+   getRuntimeProviderProfile,
+-  clearModelLock,
++  clearModelLockAfterSuccess,
+   lockModel,
+   recordModelLockoutFailure,
+   isDailyQuotaExhausted,
+@@ -146,6 +147,7 @@ import {
+   withModalityBridgeHeader,
+   withConversationId,
+ } from "./chatHelpers";
++import type { StructuredCredentialFailure } from "./credentialCooldownResponse";
+ import { buildModalityBridgeResponseHeaders } from "@/lib/guardrails/modalityBridge/bridgeResponseHeaders";
+ import { type VideoBridgeLog, deriveVideoBridgeLog } from "./chat/videoBridgeLog.ts";
+ import {
+@@ -413,6 +415,7 @@ async function handleChatImplementation(
+ 
+   // Pipeline: Start request telemetry
+   const reqId = correlationId || generateRequestId();
++  bindR9Correlation(reqId);
+   const telemetry = new RequestTelemetry(reqId);
+ 
+   const backpressure = checkConnectionCapacity();
+@@ -1542,8 +1545,10 @@ async function handleChatImplementation(
+ // on the response that leaves here (a no-op unless both PII vault flags are on).
+ export const handleChat = chatAdmission.withChatAdmission(
+   (...args: Parameters<typeof handleChatImplementation>) =>
+-    runWithRequestTokenVault(() =>
+-      runWithTurnExecutionOwnership(() => handleChatImplementation(...args))
++    runWithR9Request(() =>
++      runWithRequestTokenVault(() =>
++        runWithTurnExecutionOwnership(() => handleChatImplementation(...args))
++      )
+     )
+ );
+ 
+@@ -1729,6 +1734,10 @@ async function handleSingleModelChat(
+     if (modelStr.startsWith(runtimeOptions.providerId + "/")) return resolvedProvider;
+     return runtimeOptions.providerId;
+   })();
++  if (!isCombo && !comboName && !comboStrategy && !runtimeOptions.forceLiveComboTest && !runtimeOptions.automatedProbe) {
++    activateR9Codex(provider, apiKeyInfo?.id, model);
++  }
++  const r9 = captureR9(provider);
+   const resolvedModelGate = resolvedPolicy.createVisibleResolvedModelGate({
+     apiKeyInfo,
+     request,
+@@ -1855,6 +1864,7 @@ async function handleSingleModelChat(
+   let requestRetryAttempt = 0;
+   let requestRetryLastError = null;
+   let requestRetryLastStatus = null;
++  let requestRetryLastFailure: StructuredCredentialFailure | null = null;
+   let requestRetryLastCooldownMs = 0;
+   // Bug #3758: per-request counter bounding the early-close (STREAM_EARLY_EOF)
+   // re-attempt to exactly one for the whole request. Declared outside both retry
+@@ -1898,6 +1908,7 @@ async function handleSingleModelChat(
+   const occupancySessionKey =
+     runtimeOptions.sessionAffinityKey ?? runtimeOptions.sessionId ?? `request:${randomUUID()}`;
+   let initialPreselectedCredentials = runtimeOptions.preselectedCredentials;
++  let firstCredentialSelection = !initialPreselectedCredentials;
+   // ANTIGRAVITY_ACCOUNT_LEASE_ENABLED (#10011 re-land): off ⇒ every `agy.*` branch is inert
+   // and selection/dispatch behave exactly as before. `attempted` survives a loop restart.
+   const agy = agyLease.startAntigravityLeaseRequest(provider, runtimeOptions.correlationId);
+@@ -1918,6 +1929,7 @@ async function handleSingleModelChat(
+     const excludedConnectionIds = new Set<string>(agy.on ? agy.attempted : []);
+     let lastError = requestRetryLastError;
+     let lastStatus = requestRetryLastStatus;
++    let lastFailure = requestRetryLastFailure;
+     let lastCooldownMs = requestRetryLastCooldownMs;
+     let preselectedCredentials = initialPreselectedCredentials;
+     initialPreselectedCredentials = null;
+@@ -1942,8 +1954,39 @@ async function handleSingleModelChat(
+         const stalled = runtimeOptions.comboStalledConnections;
+         for (const id of comboStalledConnectionIds(stalled, provider)) emptyTurnExcluded.add(id);
+       }
+-      const selectCredentials = (excluded: Set<string>) =>
+-        getProviderCredentialsWithQuotaPreflight(
++      const selectCredentials = (excluded: Set<string>) => {
++        // A key-scoped opt-in canary for initial stateless Codex requests only.
++        // Never change routing of a fallback, stored continuation, forced target,
++        // combo, lease, or upstream-restricted request.
++        const balanceLocalAdmission =
++          firstCredentialSelection &&
++          process.env.OMNIROUTE_R8_QUEUE_BALANCE === "1" &&
++          Boolean(apiKeyInfo?.id) &&
++          apiKeyInfo?.id === process.env.OMNIROUTE_R8_QUEUE_BALANCE_API_KEY_ID &&
++          provider === "codex" &&
++          provider === resolvedProvider &&
++          sourceFormat === FORMATS.OPENAI_RESPONSES &&
++          !isCombo &&
++          !comboName &&
++          !comboStrategy &&
++          !hasForcedConnection &&
++          !museOwner &&
++          !runtimeOptions.managedLease &&
++          !forceLiveComboTest &&
++          !runtimeOptions.automatedProbe &&
++          !runtimeOptions.allowRateLimitedConnection &&
++          !runtimeOptions.emergencyFallbackTried &&
++          !runtimeOptions.providerFailoverPending &&
++          !runtimeOptions.previousResponseResumed &&
++          !body?._omniroutePreviousResponseResumed &&
++          !bypassProviderQuotaPolicy &&
++          excluded.size === 0 &&
++          body?.store === false &&
++          body?.previous_response_id == null &&
++          body?.conversation == null &&
++          body?.conversation_id == null;
++        firstCredentialSelection = false;
++        return getProviderCredentialsWithQuotaPreflight(
+           provider,
+           null,
+           museOwner ? [museOwner.connectionId] : effectiveAllowedConnections,
+@@ -1954,6 +1997,7 @@ async function handleSingleModelChat(
+             sessionKey: museOwner ? null : occupancySessionKey,
+             preferredConnectionIds: apiKeyInfo?.preferredConnections ?? null,
+             reserveOAuthSession: true,
++            ...(balanceLocalAdmission ? { balanceLocalAdmission: true } : {}),
+             excludeConnectionIds: Array.from(excluded),
+             ...(hasForcedConnection && !isCombo ? { explicitConnectionPin: true } : {}),
+             ...(agy.on ? { reserveAntigravityLease: true, routingRequestId: agy.requestId } : {}),
+@@ -1991,6 +2035,9 @@ async function handleSingleModelChat(
+             })(),
+           }
+         );
++      };
++      const r9SelectionStart = r9 ? performance.now() : 0;
++      markR9(r9, "credential_selection_started", { model, excluded: emptyTurnExcluded.size });
+       let credentials =
+         preselectedCredentials && emptyTurnExcluded.size === 0 && !agy.on && !museOwner
+           ? preselectedCredentials
+@@ -2003,6 +2050,16 @@ async function handleSingleModelChat(
+         // sibling, but a singleton still spends its existing retry on its original account.
+         credentials = await selectCredentials(excludedConnectionIds);
+       }
++      if (r9) {
++        const verdict = credentials as { connectionId?: unknown; allRateLimited?: unknown; allExpired?: unknown; leaseUnavailable?: unknown; lastErrorCode?: unknown; retryAfter?: unknown } | null;
++        const retryAt = typeof verdict?.retryAfter === "string" ? Date.parse(verdict.retryAfter) : NaN;
++        markR9(r9, "credential_selection_finished", {
++          model, account: verdict?.connectionId, status: Number(verdict?.lastErrorCode),
++          durationMs: performance.now() - r9SelectionStart,
++          retryMs: Number.isFinite(retryAt) ? Math.max(0, retryAt - Date.now()) : undefined,
++          outcome: verdict?.allRateLimited ? "rate_limited" : verdict?.allExpired ? "expired" : verdict?.leaseUnavailable ? "lease" : verdict?.connectionId ? "selected" : "none",
++        });
++      }
+       preselectedCredentials = null;
+       const museUnavailable = museOwner && muse.museOwnerUnavailable(museOwner, credentials);
+       if (museUnavailable) return museUnavailable;
+@@ -2052,7 +2109,10 @@ async function handleSingleModelChat(
+               `${provider}/${model} all connections cooling down (${retryDecision.retryAfterHuman || `retry in ${waitSec}s`}) — waiting ${waitSec}s before retry ${requestRetryAttempt + 1}/${retrySettings.maxRetries}`
+             );
+ 
++            markR9(r9, "cooldown_wait_started", { model, retryMs: retryDecision.waitMs });
++            const r9WaitStart = r9 ? performance.now() : 0;
+             const completed = await waitForCooldownAwareRetry(retryDecision.waitMs, requestSignal);
++            if (r9) markR9(r9, "cooldown_wait_finished", { model, durationMs: performance.now() - r9WaitStart, outcome: completed ? "success" : "failure" });
+             if (!completed) {
+               log.info(
+                 "COOLDOWN_RETRY",
+@@ -2117,7 +2177,8 @@ async function handleSingleModelChat(
+           candidateAliases,
+           isCombo,
+           shadowedNode,
+-          runtimeOptions?.correlationId ?? null
++          runtimeOptions?.correlationId ?? null,
++          lastFailure
+         );
+         // #14360: log the synthesized quota-parking refusal (never for combo targets).
+         const skip = { credentials, lastError, lastStatus, provider, model };
+@@ -2391,6 +2452,10 @@ async function handleSingleModelChat(
+         return execution.localResourcePressureResult.response;
+       }
+       const { result, tlsFingerprintUsed, wasProviderProbe } = execution;
++      markR9(r9, "credential_dispatch_result", {
++        model, account: credentials?.connectionId, status: result.status,
++        code: result.errorCode, outcome: result.success ? "success" : "failure",
++      });
+       markCustomJsonNoReplay(result.response, credentials?.providerSpecificData);
+       if (!result.success) releaseOAuthSession();
+       if (result.success && agyLease.isStreamingAntigravityResponse(result.response))
+@@ -2453,7 +2518,7 @@ async function handleSingleModelChat(
+ 
+       if (result.success) {
+         if (isCodexResponseCurrent(result.response, true)) {
+-          clearModelLock(provider, credentials.connectionId, model);
++          clearModelLockAfterSuccess(provider, credentials.connectionId, model);
+           markQuotaHealthy(credentials.connectionId);
+         }
+         // Acquired probes were settled inside execute(); other successes settle here or in combo.
+@@ -2721,8 +2786,10 @@ async function handleSingleModelChat(
+           excludedConnectionIds.add(credentials.connectionId);
+           lastError = classificationError;
+           lastStatus = result.status;
++          lastFailure = { code: result.errorCode, type: result.errorType };
+           requestRetryLastError = classificationError;
+           requestRetryLastStatus = result.status;
++          requestRetryLastFailure = lastFailure;
+           continue;
+         }
+         return withRoutingTelemetry(result.response, credentials?.connectionId);
+@@ -2771,8 +2838,10 @@ async function handleSingleModelChat(
+           excludedConnectionIds.add(credentials.connectionId);
+           lastError = result.error;
+           lastStatus = result.status;
++          lastFailure = { code: result.errorCode, type: result.errorType };
+           requestRetryLastError = result.error;
+           requestRetryLastStatus = result.status;
++          requestRetryLastFailure = lastFailure;
+           continue;
+         }
+ 
+@@ -2794,8 +2863,10 @@ async function handleSingleModelChat(
+         excludedConnectionIds.add(credentials.connectionId);
+         lastError = result.error;
+         lastStatus = result.status;
++        lastFailure = { code: result.errorCode, type: result.errorType };
+         requestRetryLastError = result.error;
+         requestRetryLastStatus = result.status;
++        requestRetryLastFailure = lastFailure;
+         continue;
+       }
+ 
+@@ -3075,8 +3146,10 @@ async function handleSingleModelChat(
+         excludedConnectionIds.add(credentials.connectionId);
+         lastError = result.error;
+         lastStatus = result.status;
++        lastFailure = { code: result.errorCode, type: result.errorType };
+         requestRetryLastError = result.error;
+         requestRetryLastStatus = result.status;
++        requestRetryLastFailure = lastFailure;
+         continue;
+       }
+ 
+diff --git a/src/sse/handlers/chatHelpers.ts b/src/sse/handlers/chatHelpers.ts
+index 08488469d4a81198aa5058637455ac00c33273f1..edbd24ae68f92f6871a5b79a8fed607bdd25093e 100644
+--- a/src/sse/handlers/chatHelpers.ts
++++ b/src/sse/handlers/chatHelpers.ts
+@@ -1,5 +1,9 @@
+ import { inheritLocalProcessPressureResponse } from "@omniroute/open-sse/utils/localPressureResponse.ts";
+-import { credentialCooldownResponse } from "./credentialCooldownResponse";
++import {
++  credentialCooldownResponse,
++  type StructuredCredentialFailure,
++} from "./credentialCooldownResponse";
++import { localAdmissionRetryAfterSeconds } from "@omniroute/open-sse/utils/localAdmissionRetry.ts";
+ import {
+   getModelInfo,
+   getComboForModel,
+@@ -633,7 +637,23 @@ export async function executeChatWithBreaker({
+                 provider,
+                 model,
+                 providerProfile,
+-                buildExhaustionOptions(correlationId ?? null, { isCombo, streamOutputEmitted })
++                buildExhaustionOptions(correlationId ?? null, {
++                  isCombo,
++                  streamOutputEmitted,
++                  ...(provider === "codex" &&
++                  failure?.code === "server_is_overloaded" &&
++                  failure?.outputEmitted === false &&
++                  [502, 503].includes(Number(failure?.status)) &&
++                  failure?.retryHeaders?.["retry-after"] !== undefined
++                    ? {
++                        headers: failure.retryHeaders,
++                        structuredError: {
++                          code: "server_is_overloaded",
++                          type: "server_error",
++                        },
++                      }
++                    : {}),
++                })
+               );
+             },
+           })
+@@ -820,10 +840,11 @@ export function handleNoCredentials(
+   candidateAliases?: readonly string[],
+   isCombo: boolean = false,
+   shadowedNode: ShadowedProviderNode | null = null,
+-  correlationId?: string | null
++  correlationId?: string | null,
++  failure?: StructuredCredentialFailure | null
+ ) {
+   if (credentials?.allRateLimited) {
+-    return credentialCooldownResponse(credentials, provider, model, lastError, lastStatus);
++    return credentialCooldownResponse(credentials, provider, model, lastError, lastStatus, failure);
+   }
+ 
+   if (lastError && lastStatus) {
+@@ -833,7 +854,26 @@ export function handleNoCredentials(
+       lastStatus,
+       ...(correlationId ? { correlationId } : {}),
+     });
+-    return errorResponse(lastStatus, lastError);
++    const localReason =
++      failure?.code === "SEMAPHORE_TIMEOUT"
++        ? "semaphore_timeout"
++        : failure?.code === "SEMAPHORE_QUEUE_FULL"
++          ? "semaphore_queue_full"
++          : undefined;
++    if (localReason) {
++      const retryAfter = localAdmissionRetryAfterSeconds();
++      return errorResponse(lastStatus, lastError, {
++        code: localReason,
++        type: "rate_limit_error",
++        reason: localReason,
++        retryAfter,
++      });
++    }
++    return errorResponse(lastStatus, lastError, {
++      code: failure?.code ?? undefined,
++      type: failure?.type ?? undefined,
++      reason: failure?.reason ?? undefined,
++    });
+   }
+   if (credentials?.allExpired) {
+     // Every connection for this provider is in a terminal state (expired,
+diff --git a/src/sse/handlers/credentialCooldownResponse.ts b/src/sse/handlers/credentialCooldownResponse.ts
+index 8b48d551a98e7fa6f076422fa36ea5bfb008b9ac..36fef62ad3db0dddc76ed366f0c7c7d55242ae9a 100644
+--- a/src/sse/handlers/credentialCooldownResponse.ts
++++ b/src/sse/handlers/credentialCooldownResponse.ts
+@@ -1,9 +1,6 @@
+ import { HTTP_STATUS } from "@omniroute/open-sse/config/constants.ts";
+-import {
+-  errorResponse,
+-  modelCooldownResponse,
+-  unavailableResponse,
+-} from "@omniroute/open-sse/utils/error.ts";
++import { errorResponse, modelCooldownResponse } from "@omniroute/open-sse/utils/error.ts";
++import { isLocalAdmissionCode } from "@omniroute/open-sse/utils/localAdmissionRetry.ts";
+ import * as log from "../utils/logger";
+ 
+ type CredentialCooldownState = {
+@@ -17,13 +14,21 @@ type CredentialCooldownState = {
+   connectionsCount?: number;
+ };
+ 
++export type StructuredCredentialFailure = {
++  code?: string | null;
++  type?: string | null;
++  reason?: string | null;
++  headers?: Headers | Record<string, string> | null;
++};
++
+ /** Preserve the existing cooldown diagnostics, with a specific learned-rejection response. */
+ export function credentialCooldownResponse(
+   credentials: CredentialCooldownState,
+   provider: string,
+   model: string,
+   lastError: string | null,
+-  lastStatus: number | null
++  lastStatus: number | null,
++  failure?: StructuredCredentialFailure | null
+ ) {
+   if (credentials.modelNotSupported === true) {
+     return errorResponse(400, "The requested model is not supported.", {
+@@ -31,8 +36,13 @@ export function credentialCooldownResponse(
+       type: "invalid_request_error",
+     });
+   }
+-  const errorMsg = lastError || credentials.lastError || "Unavailable";
+-  const status = lastStatus || Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
++  const localFailure = isLocalAdmissionCode(failure?.code);
++  const errorMsg =
++    (localFailure ? credentials.lastError : lastError) || credentials.lastError || "Unavailable";
++  const status =
++    (localFailure ? Number(credentials.lastErrorCode) : lastStatus) ||
++    Number(credentials.lastErrorCode) ||
++    HTTP_STATUS.RATE_LIMITED;
+   const cooldownModel =
+     typeof credentials.cooldownModel === "string" && credentials.cooldownModel.trim().length > 0
+       ? credentials.cooldownModel.trim()
+@@ -54,11 +64,20 @@ export function credentialCooldownResponse(
+     });
+   }
+ 
++  if (typeof failure?.code === "string" && !isLocalAdmissionCode(failure.code)) {
++    return errorResponse(status, `[${provider}/${model}] ${errorMsg}`, {
++      code: failure.code,
++      type: failure.type ?? undefined,
++      reason: failure.reason ?? undefined,
++      retryAfter: credentials.retryAfter,
++    });
++  }
++
+   log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
+-  return unavailableResponse(
+-    status,
+-    `[${provider}/${model}] ${errorMsg}`,
+-    credentials.retryAfter,
+-    credentials.retryAfterHuman
+-  );
++  const fallbackCode = status === HTTP_STATUS.RATE_LIMITED ? "rate_limited" : "service_unavailable";
++  return errorResponse(status, `[${provider}/${model}] ${errorMsg}`, {
++    code: fallbackCode,
++    type: status === HTTP_STATUS.RATE_LIMITED ? "rate_limit_error" : "server_error",
++    retryAfter: credentials.retryAfter,
++  });
+ }
+diff --git a/src/sse/services/auth.ts b/src/sse/services/auth.ts
+index ee6ea15091f5810edfc0df087a18fff448a2c8d2..6ccc65162f37afd2a2ad73af4ea747c770d945b2 100644
+--- a/src/sse/services/auth.ts
++++ b/src/sse/services/auth.ts
+@@ -1,3 +1,4 @@
++import { captureR9, markR9 } from "@omniroute/open-sse/utils/codexR9Trace.ts";
+ import type { CredentialSelectionOptions } from "./credentialSelectionOptions";
+ import { mayWriteCodexConnection } from "@/lib/db/codexConnectionFences";
+ export type { CredentialSelectionOptions } from "./credentialSelectionOptions";
+@@ -241,8 +242,12 @@ import { isRequestScopedServerFailure } from "./syntheticEmptyStream.ts";
+ import { getM365ReasoningCapSiblings } from "@omniroute/open-sse/services/m365ErrorPolicy.ts";
+ import {
+   getOAuthSessionAvailability,
++  getOAuthRequestCounts,
+   reserveOAuthSession,
+ } from "@omniroute/open-sse/services/oauthSessionOccupancy.ts";
++import { getStats as getAccountSemaphoreStats } from "@omniroute/open-sse/services/accountSemaphore.ts";
++import { narrowByLocalAdmissionPressure } from "@omniroute/open-sse/services/localAdmissionPressure.ts";
++import { isOpenAIResponsesStoreEnabled } from "@/lib/providers/requestDefaults";
+ import {
+   logCredentialPoolState,
+   formatConnectionPrefixesForLog,
+@@ -1022,12 +1027,15 @@ export async function getProviderCredentials(
+     return null;
+   }
+ 
++  const r9 = captureR9(provider);
++  const r9LockStart = r9 ? performance.now() : 0;
+   const selectionLock = options._leaseRetryWithLockHeld
+     ? null
+     : createSelectionLock(getSelectionMutexKey(provider, options));
+ 
+   try {
+     await selectionLock?.wait;
++    if (r9) markR9(r9, "selection_mutex_acquired", { model: requestedModel, durationMs: performance.now() - r9LockStart });
+ 
+     // No-auth providers need no DB connection — return synthetic credentials
+     // so the executor receives a valid credentials object without auth headers being added.
+@@ -1135,6 +1143,7 @@ export async function getProviderCredentials(
+     // The active, key-scoped pool before any pin narrows it: per-account catalogs (antigravity/agy)
+     // judge "does some account list the model" over the whole pool, not just the pinned account.
+     const inventoryPoolConnections = connections;
++    markR9(r9, "active_account_pool", { model: requestedModel, count: connectionsRaw.length, retained: connections.length });
+     let explicitProbeKind: "probe" | "suppressed" | "skip" = "skip";
+     if (forcedConnectionId && !connections.some((c) => c.id === forcedConnectionId)) {
+       const pinnedRaw = await getCachedProviderConnectionById(forcedConnectionId);
+@@ -1499,6 +1508,7 @@ export async function getProviderCredentials(
+       }
+     }
+ 
++    markR9(r9, "account_eligibility", { model: requestedModel, count: connections.length, retained: availableConnections.length, candidates: connectionFilterStatus });
+     log.debug(
+       "AUTH",
+       `${provider} | available: ${availableConnections.length}/${connections.length}`
+@@ -1702,6 +1712,7 @@ export async function getProviderCredentials(
+       );
+     }
+ 
++    if (r9 && blockedByPeakHour.length) markR9(r9, "peak_hour_filter", { model: requestedModel, count: availableConnections.length, retained: peakHourEligibleConnections.length, candidates: blockedByPeakHour.map((x) => [x.id, "peakHourProtected"] as const) });
+     if (peakHourEligibleConnections.length === 0 && availableConnections.length > 0) {
+       invalidateManagedLease(options, "QUOTA_UNAVAILABLE");
+       return buildPeakHourProtectionRateLimitedResult(provider, blockedByPeakHour);
+@@ -1747,6 +1758,7 @@ export async function getProviderCredentials(
+       );
+     }
+ 
++    if (r9 && blockedByPolicy.length) markR9(r9, "quota_policy_filter", { model: requestedModel, count: peakHourEligibleConnections.length, retained: policyEligibleConnections.length, candidates: blockedByPolicy.map((x) => [x.id, "quotaPolicy"] as const) });
+     if (policyEligibleConnections.length === 0 && availableConnections.length > 0) {
+       const transportUnavailable = connections.filter(
+         (connection) =>
+@@ -1819,6 +1831,7 @@ export async function getProviderCredentials(
+       );
+     }
+ 
++    if (r9 && exhaustedQuota.length) markR9(r9, "cached_quota_filter", { model: requestedModel, count: policyEligibleConnections.length, retained: withQuota.length, candidates: exhaustedQuota.map((x) => [x.id, "quotaExhausted"] as const) });
+     if (withQuota.length === 0 && exhaustedQuota.length > 0) {
+       const earliestResetAt = getEarliestFutureDate(
+         exhaustedQuota.map((c) => {
+@@ -1888,11 +1901,13 @@ export async function getProviderCredentials(
+     const policyValidLeaseCandidates = options._leaseCandidateIds
+       ? subscriptionFirst.filter((candidate) => options._leaseCandidateIds!.includes(candidate.id))
+       : subscriptionFirst;
++    if (r9) markR9(r9, "subscription_lease_candidate_pool", { model: requestedModel, count: withQuota.length, retained: policyValidLeaseCandidates.length });
+     if (policyValidLeaseCandidates.length === 0) return null;
+     const leasePolicy = await applyExclusiveConnectionLeasePolicy(
+       policyValidLeaseCandidates,
+       options
+     );
++    if (r9) markR9(r9, "lease_policy_pool", { model: requestedModel, count: policyValidLeaseCandidates.length, retained: leasePolicy.connections.length });
+     if (leasePolicy.error) return { [leasePolicy.error]: true };
+     if (leasePolicy.connections.length === 0) {
+       if (options.lease?.mode === "request" && leasePolicy.activeLease) {
+@@ -1992,7 +2007,57 @@ export async function getProviderCredentials(
+ 
+     // A pin, lease or key preference above keeps its account whatever the load (prompt cache).
+     // Global routing below skips accounts already at their concurrency cap.
+-    const orderedConnections = skipFullAccounts(provider, allOrderedConnections);
++    const existingOrderedConnections = skipFullAccounts(provider, allOrderedConnections);
++    // R8a only narrows the existing, policy-valid pool for the first stateless dispatch.
++    // No pin, preference, lease, affinity or retry is overridden. Actual admission still
++    // happens in acquireMany(); the snapshot is only an advisory ranking signal.
++    const balanceLocalAdmission =
++      options.balanceLocalAdmission === true &&
++      provider === "codex" &&
++      !connection &&
++      !forcedConnectionId &&
++      !options.forcedConnectionId &&
++      !options.explicitConnectionPin &&
++      !options.lease &&
++      !options.preferredConnectionIds?.length &&
++      !allowSuppressedConnections &&
++      !allowRateLimitedConnections &&
++      !bypassQuotaPolicy &&
++      excludedConnectionIds.size === 0 &&
++      sessionAffinityTtlMs <= 0 &&
++      options.reserveOAuthSession === true &&
++      Boolean(options.sessionKey) &&
++      Boolean(requestedModel) &&
++      allOrderedConnections.length > 1 &&
++      typeof strategy === "string" &&
++      ["fill-first", "priority", "round-robin", "p2c", "least-used"].includes(strategy) &&
++      allOrderedConnections.every(
++        (candidate) =>
++          candidate.authType === "oauth" &&
++          !isOpenAIResponsesStoreEnabled(candidate.providerSpecificData)
++      );
++    const pressureCandidates = balanceLocalAdmission
++      ? narrowByLocalAdmissionPressure(
++          provider,
++          existingOrderedConnections.map((candidate) => ({
++            id: candidate.id,
++            ...buildConnectionConcurrencyFields(candidate),
++          })),
++          getAccountSemaphoreStats(),
++          getOAuthRequestCounts()
++        )
++      : null;
++    const orderedConnections = pressureCandidates
++      ? existingOrderedConnections.filter((candidate) => pressureCandidates.has(candidate.id))
++      : existingOrderedConnections;
++
++    markR9(r9, "local_admission_pool", { model: requestedModel, count: allOrderedConnections.length, retained: orderedConnections.length });
++    if (pressureCandidates) {
++      log.debug("AUTH", "codex R8a local admission ranking", {
++        candidates: existingOrderedConnections.length,
++        retained: orderedConnections.length,
++      });
++    }
+ 
+     if (connection) {
+       // Active lease, API-key preference, or session affinity selected before global routing.
+@@ -2252,7 +2317,8 @@ export async function getProviderCredentials(
+       );
+     }
+ 
+-    return materializeConnection(connection, options, {
++    markR9(r9, "account_selected_before_preflight", { model: requestedModel, account: connection.id });
++    const materialized = materializeConnection(connection, options, {
+       exclusiveLease,
+       ...probeStamp,
+       routingLease: reserved.lease,
+@@ -2260,6 +2326,10 @@ export async function getProviderCredentials(
+       selectedByApiKeyPreference,
+       preferredFallbackAvailable,
+     });
++    // For the opt-in path, publish the existing OAuth occupancy reservation before
++    // releasing the provider selection mutex. This is not a semaphore reservation.
++    // Legacy paths retain their previous lock lifetime.
++    return balanceLocalAdmission ? await materialized : materialized;
+   } finally {
+     selectionLock?.release();
+   }
+@@ -2390,6 +2460,8 @@ export async function getProviderCredentialsWithQuotaPreflight(
+       provider === "codex" || provider === "openrouter" || isAntigravityQuotaProvider(provider);
+     const preflightCredentials =
+       requestedModel && modelAwarePreflight ? { ...credentials, requestedModel } : credentials;
++    const r9Preflight = captureR9(provider);
++    const r9PreflightStart = r9Preflight ? performance.now() : 0;
+     let preflight;
+     try {
+       preflight = await preflightQuota(
+@@ -2408,6 +2480,7 @@ export async function getProviderCredentialsWithQuotaPreflight(
+       releaseRoutingLeaseFromCredentials(credentials);
+       throw error;
+     }
++    if (r9Preflight) markR9(r9Preflight, "quota_preflight_finished", { model: requestedModel, account: connectionId, durationMs: performance.now() - r9PreflightStart, outcome: preflight.proceed ? "success" : "failure" });
+     if (preflight.proceed) {
+       const committed = await commitLease();
+       if (committed === null) continue;
+diff --git a/src/sse/services/credentialSelectionOptions.ts b/src/sse/services/credentialSelectionOptions.ts
+index d3eb9613441535ccd14289979ad0281db30c1b70..3a82ea487a9b06fdccc5c20682da199b8ef7a8f0 100644
+--- a/src/sse/services/credentialSelectionOptions.ts
++++ b/src/sse/services/credentialSelectionOptions.ts
+@@ -20,6 +20,8 @@ export interface CredentialSelectionOptions {
+   sessionKey?: string | null;
+   sessionAffinityTtlMs?: number | null;
+   reserveOAuthSession?: boolean;
++  /** R8a: opt-in local pressure ranking for the initial, unpinned stateless chat selection. */
++  balanceLocalAdmission?: boolean;
+   lease?: CredentialLeaseSelectionContext;
+   materializeCredentials?: boolean;
+   deferLeaseClaim?: boolean;
+diff --git a/tests/unit/codex-capacity-artifact-persistence.test.ts b/tests/unit/codex-capacity-artifact-persistence.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ead0557a055e8e33cfeba71365136287a8f652b
+--- /dev/null
++++ b/tests/unit/codex-capacity-artifact-persistence.test.ts
+@@ -0,0 +1,132 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import os from "node:os";
++import path from "node:path";
++
++import {
++  useDecollidedMigrationsDir
++} from "./helpers/decollidedMigrationsDir.ts";
++
++useDecollidedMigrationsDir();
++
++const dir = fs.mkdtempSync(
++  path.join(os.tmpdir(), "omni-capacity-test-")
++);
++
++process.env.DATA_DIR = dir;
++
++const core = await import("../../src/lib/db/core.ts");
++
++const logs = await import(
++  "../../src/lib/usage/callLogs.ts"
++);
++
++const writer = await import(
++  "../../src/lib/usage/callLogArtifactWriter.ts"
++);
++
++const { protectErrorPayloadForLog } = await import(
++  "../../src/lib/logPayloads.ts"
++);
++
++const { createStreamFailureFinalizers } = await import(
++  "../../open-sse/utils/streamFailureFinalization.ts"
++);
++
++test.after(async () => {
++  await logs.waitForCallLogSaves(60000);
++  await writer.closeCallLogArtifactWriter();
++  core.resetDbInstance();
++  fs.rmSync(dir, { recursive: true, force: true });
++});
++
++for (const withAdvice of [true, false]) {
++  test(`overload artifact roundtrip, advice=${withAdvice}`, async () => {
++    let completion: any;
++
++    const { handleStreamFailure } =
++      createStreamFailureFinalizers({
++        isFailureCompletionRecorded: () => false,
++        onStreamComplete: value => {
++          completion = value;
++        },
++        persistFailureUsage: () => {},
++        hasEmittedOutput: () => false,
++      });
++
++    handleStreamFailure({
++      status: 502,
++      code: "server_is_overloaded",
++      type: "server_error",
++      message: "Temporary upstream overload",
++      ...(withAdvice
++        ? { retryHeaders: { "retry-after": "15" } }
++        : {}),
++    });
++
++    assert.ok(completion);
++
++    const id = crypto.randomUUID();
++
++    await logs.saveCallLog({
++      id,
++      method: "POST",
++      path: "/v1/responses",
++      status: completion.status,
++      model: "test-model",
++      provider: "codex",
++      duration: 6000,
++      responseBody: completion.responseBody,
++      error: completion.error,
++    });
++
++    assert.equal(
++      await logs.waitForCallLogSaves(60000),
++      true
++    );
++
++    const row = core.getDbInstance().prepare(`
++      SELECT detail_state, artifact_relpath
++      FROM call_logs WHERE id = ?
++    `).get(id) as any;
++
++    assert.equal(row.detail_state, "ready");
++    assert.ok(row.artifact_relpath);
++
++    const artifact = JSON.parse(fs.readFileSync(
++      path.join(dir, "call_logs", row.artifact_relpath),
++      "utf8"
++    ));
++
++    const body = artifact.responseBody;
++
++    assert.equal(body.error.code, "server_is_overloaded");
++    assert.equal(body.diagnostics.output_emitted, false);
++    assert.equal(body.diagnostics.retry_advice_present, withAdvice);
++    assert.equal(
++      body.error.headers?.["retry-after"],
++      withAdvice ? "15" : undefined
++    );
++  });
++}
++
++test("sanitizer still removes credentials and opaque codes", () => {
++  const result = protectErrorPayloadForLog({
++    error: {
++      code: "opaque-private-code-123456789",
++      type: "server_error",
++      message: "Test failure",
++      headers: {
++        authorization: "Bearer fake-test-credential",
++        cookie: "fake-test-cookie",
++      },
++    },
++  });
++
++  const serialized = JSON.stringify(result);
++
++  assert.doesNotMatch(serialized, /fake-test-credential/);
++  assert.doesNotMatch(serialized, /fake-test-cookie/);
++  assert.doesNotMatch(serialized, /opaque-private-code/);
++});
+diff --git a/tests/unit/codex-capacity-cooldown-r4.test.ts b/tests/unit/codex-capacity-cooldown-r4.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..96368a123e7e17f57c934a6a78d05f46cd3ca490
+--- /dev/null
++++ b/tests/unit/codex-capacity-cooldown-r4.test.ts
+@@ -0,0 +1,104 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import os from "node:os";
++import path from "node:path";
++
++import {
++  createProviderConnection,
++  getProviderConnectionById,
++} from "../../src/lib/db/providers.ts";
++
++import {
++  markAccountUnavailable,
++  getProviderCredentials,
++  buildExhaustionOptions,
++} from "../../src/sse/services/auth.ts";
++
++import {
++  isModelLocked,
++  getModelLockoutInfo,
++  getRuntimeProviderProfile,
++} from "../../open-sse/services/accountFallback.ts";
++
++test("overload creates an exact-model cooldown", async () => {
++  assert.ok(
++    process.env.DATA_DIR?.startsWith(
++      path.join(os.tmpdir(), "omniroute-test-")
++    ),
++    "Refusing to test outside isolated database"
++  );
++
++  const account = await createProviderConnection({
++    provider: "codex",
++    authType: "oauth",
++    name: "R4 test account",
++    accessToken: "fake-local-test-token",
++    isActive: true,
++    testStatus: "active",
++    expiresAt: new Date(Date.now() + 3600000).toISOString(),
++    providerSpecificData: {
++      planType: "pro",
++      disableCooling: false,
++    },
++  });
++
++  const id = String(account.id);
++
++  const before = await getProviderCredentials(
++    "codex", null, [id], "gpt-6.1-sol"
++  );
++
++  assert.equal(before?.connectionId, id);
++
++  const result = await markAccountUnavailable(
++    id,
++    502,
++    "Our servers are currently overloaded. Please try again later.",
++    "codex",
++    "gpt-6.1-sol",
++    {
++      ...(await getRuntimeProviderProfile("codex")),
++      useUpstreamRetryHints: true,
++    },
++    buildExhaustionOptions(null, {
++      isCombo: false,
++      streamOutputEmitted: false,
++      headers: { "retry-after": "350" },
++      structuredError: {
++        code: "server_is_overloaded",
++        type: "server_error",
++      },
++    })
++  );
++
++  console.log("Cooldown result:", result);
++
++  assert.ok(result.cooldownMs >= 350000);
++
++  assert.equal(
++    isModelLocked("codex", id, "gpt-6.1-sol"),
++    true
++  );
++
++  console.log("Model lock:", getModelLockoutInfo(
++    "codex", id, "gpt-6.1-sol"
++  ));
++
++  const after = await getProviderCredentials(
++    "codex", null, [id], "gpt-6.1-sol"
++  );
++
++  assert.notEqual(after?.connectionId, id);
++
++  assert.equal(
++    isModelLocked("codex", id, "gpt-6-sol"),
++    false
++  );
++
++  const stored = await getProviderConnectionById(id);
++
++  assert.ok(stored?.isActive);
++  assert.ok(!stored?.rateLimitedUntil);
++
++  console.log("PASS: Overloaded model blocked; account remains active.");
++});
+diff --git a/tests/unit/codex-capacity-resilience-r7-pipeline.test.ts b/tests/unit/codex-capacity-resilience-r7-pipeline.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb41a2f0da7aaac8916b441d8fef88ee255ca863
+--- /dev/null
++++ b/tests/unit/codex-capacity-resilience-r7-pipeline.test.ts
+@@ -0,0 +1,351 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++
++import { createChatPipelineHarness } from "../integration/_chatPipelineHarness.ts";
++
++process.env.NODE_ENV = "test";
++process.env.APP_LOG_LEVEL = "error";
++const harness = await createChatPipelineHarness("capacity-resilience-r7-pipeline");
++const { buildOpenAIResponse, buildRequest, handleChat, resetStorage, settingsDb, waitFor } =
++  harness;
++const providersDb = await import("../../src/lib/db/providers.ts");
++const readCache = await import("../../src/lib/db/readCache.ts");
++const rateLimitManager = await import("../../open-sse/services/rateLimitManager.ts");
++const accountSemaphore = await import("../../open-sse/services/accountSemaphore.ts");
++
++type OpenStream = { finish: () => void; cancel: () => void };
++
++function openStream(text: string): { response: Response; stream: OpenStream } {
++  let controller!: ReadableStreamDefaultController<Uint8Array>;
++  let settled = false;
++  const encoder = new TextEncoder();
++  const body = new ReadableStream<Uint8Array>({
++    start(next) {
++      controller = next;
++      controller.enqueue(
++        encoder.encode(
++          `data: ${JSON.stringify({
++            id: "r7-stream",
++            object: "chat.completion.chunk",
++            choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
++          })}\n\n`
++        )
++      );
++    },
++    cancel() {
++      settled = true;
++    },
++  });
++  return {
++    response: new Response(body, {
++      status: 200,
++      headers: { "Content-Type": "text/event-stream" },
++    }),
++    stream: {
++      finish() {
++        if (settled) return;
++        settled = true;
++        controller.enqueue(
++          encoder.encode(
++            `data: ${JSON.stringify({
++              id: "r7-stream-done",
++              object: "chat.completion.chunk",
++              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
++            })}\n\n`
++          )
++        );
++        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
++        controller.close();
++      },
++      cancel() {
++        if (settled) return;
++        settled = true;
++        void controller.close();
++      },
++    },
++  };
++}
++
++async function seedCapped(name: string, priority: number) {
++  const connection = await providersDb.createProviderConnection({
++    provider: "openai",
++    authType: "apikey",
++    name,
++    apiKey: `sk-${name}`,
++    isActive: true,
++    testStatus: "active",
++    priority,
++    rateLimitProtection: true,
++    rateLimitOverrides: { maxConcurrent: 1, minTime: 1, maxWaitMs: 10_000 },
++  });
++  readCache.invalidateDbCache("connections");
++  await rateLimitManager.initializeRateLimits();
++  return connection;
++}
++
++function request(
++  body: Record<string, unknown>,
++  signal?: AbortSignal,
++  headers: Record<string, string> = {}
++) {
++  if (!signal) return buildRequest({ body, headers });
++  return new Request("http://localhost/v1/chat/completions", {
++    method: "POST",
++    headers: { "Content-Type": "application/json", ...headers },
++    body: JSON.stringify(body),
++    signal,
++  });
++}
++
++test.beforeEach(async () => {
++  accountSemaphore.resetAll();
++  await rateLimitManager.__resetRateLimitManagerForTests();
++  await resetStorage();
++  await settingsDb.updateSettings({ requestRetry: 0, maxRetryIntervalSec: 1 });
++});
++
++test.after(async () => {
++  accountSemaphore.resetAll();
++  await rateLimitManager.__resetRateLimitManagerForTests();
++  await harness.cleanup();
++});
++
++test("single-account semaphore timeout is a final local 429 with no second upstream call", async () => {
++  const connection = await seedCapped("r7-single", 1);
++  const streams: OpenStream[] = [];
++  let dispatches = 0;
++  globalThis.fetch = async () => {
++    dispatches += 1;
++    const next = openStream("holder");
++    streams.push(next.stream);
++    return next.response;
++  };
++
++  const first = await handleChat(
++    request({
++      model: "openai/r7-model",
++      stream: true,
++      messages: [{ role: "user", content: "hold" }],
++    })
++  );
++  assert.equal(first.status, 200);
++  const firstReader = first.body?.getReader();
++  await firstReader?.read();
++
++  rateLimitManager.refreshConnectionRateLimits(connection.id, {
++    maxConcurrent: 1,
++    minTime: 1,
++    maxWaitMs: 20,
++  });
++  const rejected = await handleChat(
++    request({
++      model: "openai/r7-model",
++      stream: false,
++      messages: [{ role: "user", content: "queued" }],
++    })
++  );
++  const body = (await rejected.json()) as { error?: Record<string, unknown> };
++
++  assert.equal(rejected.status, 429);
++  assert.equal(body.error?.code, "semaphore_timeout");
++  assert.equal(dispatches, 1);
++  await firstReader?.cancel();
++  for (const stream of streams) stream.cancel();
++});
++
++test("local admission failure falls back to an eligible sibling and calls upstream once", async () => {
++  const firstConnection = await seedCapped("r7-fallback-a", 1);
++  const secondConnection = await seedCapped("r7-fallback-b", 2);
++  const streams: OpenStream[] = [];
++  let dispatches = 0;
++  globalThis.fetch = async () => {
++    dispatches += 1;
++    if (dispatches > 1) return buildOpenAIResponse("sibling success", "r7-model");
++    const next = openStream("sibling");
++    streams.push(next.stream);
++    return next.response;
++  };
++
++  const holder = await handleChat(
++    request({
++      model: "openai/r7-model",
++      stream: true,
++      messages: [{ role: "user", content: "hold" }],
++    })
++  );
++  assert.equal(holder.status, 200);
++  const holderReader = holder.body?.getReader();
++  await holderReader?.read();
++  rateLimitManager.refreshConnectionRateLimits(firstConnection.id, {
++    maxConcurrent: 1,
++    minTime: 1,
++    maxWaitMs: 20,
++  });
++
++  const result = await handleChat(
++    request({
++      model: "openai/r7-model",
++      stream: false,
++      messages: [{ role: "user", content: "retry" }],
++    })
++  );
++  assert.equal(result.status, 200);
++  assert.equal(dispatches, 2);
++
++  await holderReader?.cancel();
++  for (const stream of streams) stream.cancel();
++  assert.equal(secondConnection.isActive, true);
++});
++
++test("all eligible accounts under upstream cooldown do not call the provider", async () => {
++  const retryAt = new Date(Date.now() + 15_000).toISOString();
++  for (const name of ["r7-cooldown-a", "r7-cooldown-b"]) {
++    await providersDb.createProviderConnection({
++      provider: "openai",
++      authType: "apikey",
++      name,
++      apiKey: `sk-${name}`,
++      isActive: true,
++      testStatus: "active",
++      rateLimitedUntil: retryAt,
++    });
++  }
++  readCache.invalidateDbCache("connections");
++  let dispatches = 0;
++  globalThis.fetch = async () => {
++    dispatches += 1;
++    return new Response("unexpected upstream call", { status: 500 });
++  };
++  const response = await handleChat(
++    request({
++      model: "openai/r7-model",
++      stream: false,
++      messages: [{ role: "user", content: "cooldown" }],
++    })
++  );
++  const body = (await response.json()) as { error?: Record<string, unknown> };
++  assert.equal(response.status, 429);
++  assert.notEqual(body.error?.code, "semaphore_timeout");
++  assert.equal(dispatches, 0);
++  assert.ok(Number(response.headers.get("Retry-After")) >= 1);
++});
++
++test("mixed local congestion and upstream cooldown preserves the upstream terminal result", async () => {
++  const held = await seedCapped("r7-mixed-held", 1);
++  await providersDb.createProviderConnection({
++    provider: "openai",
++    authType: "apikey",
++    name: "r7-mixed-cooldown",
++    apiKey: "sk-r7-mixed-cooldown",
++    isActive: true,
++    testStatus: "active",
++    rateLimitedUntil: new Date(Date.now() + 15_000).toISOString(),
++  });
++  readCache.invalidateDbCache("connections");
++  const streams: OpenStream[] = [];
++  let dispatches = 0;
++  globalThis.fetch = async () => {
++    dispatches += 1;
++    const next = openStream("holder");
++    streams.push(next.stream);
++    return next.response;
++  };
++  const holder = await handleChat(
++    request({
++      model: "openai/r7-model",
++      stream: true,
++      messages: [{ role: "user", content: "hold" }],
++    })
++  );
++  const reader = holder.body!.getReader();
++  await reader.read();
++  rateLimitManager.refreshConnectionRateLimits(held.id, {
++    maxConcurrent: 1,
++    minTime: 1,
++    maxWaitMs: 20,
++  });
++  const response = await handleChat(
++    request({
++      model: "openai/r7-model",
++      stream: false,
++      messages: [{ role: "user", content: "mixed" }],
++    })
++  );
++  const body = (await response.json()) as { error?: Record<string, unknown> };
++  assert.equal(response.status, 429);
++  assert.notEqual(body.error?.code, "semaphore_timeout");
++  assert.equal(dispatches, 1);
++  await reader.cancel();
++  for (const stream of streams) stream.cancel();
++});
++
++async function assertTerminalResponse(status: 401 | 402, code: string) {
++  const connection = await seedCapped(`r7-terminal-${status}`, 1);
++  let dispatches = 0;
++  globalThis.fetch = async () => {
++    dispatches += 1;
++    return new Response(
++      JSON.stringify({ error: { message: "terminal", code, type: "upstream_error" } }),
++      {
++        status,
++        headers: { "Content-Type": "application/json" },
++      }
++    );
++  };
++  const response = await handleChat(
++    request({
++      model: "openai/r7-model",
++      stream: false,
++      messages: [{ role: "user", content: "terminal" }],
++    })
++  );
++  const body = (await response.json()) as { error?: Record<string, unknown> };
++  assert.equal(response.status, status);
++  assert.equal(body.error?.code, code);
++  assert.equal(dispatches, 1);
++  assert.equal(connection.isActive, true);
++}
++
++test("terminal authentication response remains terminal in the routing pipeline", async () => {
++  await assertTerminalResponse(401, "invalid_api_key");
++});
++
++test("terminal quota response remains terminal in the routing pipeline", async () => {
++  await assertTerminalResponse(402, "insufficient_quota");
++});
++
++test("queued client cancellation returns 499 without an upstream dispatch", async () => {
++  const connection = await seedCapped("r7-cancel", 1);
++  let dispatches = 0;
++  globalThis.fetch = async () => {
++    dispatches += 1;
++    return openStream("holder").response;
++  };
++  const holder = await handleChat(
++    request({
++      model: "openai/r7-model",
++      stream: true,
++      messages: [{ role: "user", content: "hold" }],
++    })
++  );
++  const holderReader = holder.body!.getReader();
++  await holderReader.read();
++  rateLimitManager.refreshConnectionRateLimits(connection.id, {
++    maxConcurrent: 1,
++    minTime: 1,
++    maxWaitMs: 500,
++  });
++  const controller = new AbortController();
++  const queued = handleChat(
++    request(
++      { model: "openai/r7-model", stream: false, messages: [{ role: "user", content: "cancel" }] },
++      controller.signal
++    )
++  );
++  await waitFor(() => (accountSemaphore.getStats()[`openai:${connection.id}`]?.queued ?? 0) > 0);
++  controller.abort();
++  const cancelled = await queued;
++  assert.equal(cancelled.status, 499);
++  assert.equal(dispatches, 1);
++  await holderReader.cancel();
++});
+diff --git a/tests/unit/codex-capacity-resilience-r7.test.ts b/tests/unit/codex-capacity-resilience-r7.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d50d2614bed304cfc483017bdb47d60d635bf0ea
+--- /dev/null
++++ b/tests/unit/codex-capacity-resilience-r7.test.ts
+@@ -0,0 +1,272 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++
++import { handleNoCredentials } from "../../src/sse/handlers/chatHelpers.ts";
++import {
++  createStreamingErrorResult,
++  isSemaphoreCapacityError,
++} from "../../open-sse/handlers/chatCore/streamErrorResult.ts";
++import {
++  localAdmissionRetryAfterSeconds,
++  LOCAL_ADMISSION_RETRY_MAX_SECONDS,
++  LOCAL_ADMISSION_RETRY_MIN_SECONDS,
++} from "../../open-sse/utils/localAdmissionRetry.ts";
++
++type ErrorBody = {
++  error?: {
++    type?: string;
++    code?: string;
++    reason?: string;
++    retry_after?: number;
++    reset_at?: string;
++    message?: string;
++  };
++};
++
++async function json(response: Response): Promise<ErrorBody> {
++  return (await response.json()) as ErrorBody;
++}
++
++test("local admission retry advice is bounded and jittered", () => {
++  assert.equal(
++    localAdmissionRetryAfterSeconds(() => 0),
++    LOCAL_ADMISSION_RETRY_MIN_SECONDS
++  );
++  assert.equal(
++    localAdmissionRetryAfterSeconds(() => 0.999999),
++    LOCAL_ADMISSION_RETRY_MAX_SECONDS
++  );
++  for (const draw of [-1, Number.NaN, 0.25, 0.5, 2]) {
++    const value = localAdmissionRetryAfterSeconds(() => draw);
++    assert.ok(value >= LOCAL_ADMISSION_RETRY_MIN_SECONDS);
++    assert.ok(value <= LOCAL_ADMISSION_RETRY_MAX_SECONDS);
++  }
++});
++
++test("single-account semaphore timeout survives credential exhaustion with classification", async () => {
++  const response = handleNoCredentials(
++    null,
++    "conn-local",
++    "codex",
++    "gpt-6.1-sol",
++    "Semaphore timeout after 25ms",
++    429,
++    [],
++    false,
++    null,
++    "r7-single",
++    {
++      code: "SEMAPHORE_TIMEOUT",
++      type: "account_semaphore_capacity",
++    }
++  );
++  const body = await json(response);
++
++  assert.equal(response.status, 429);
++  assert.equal(body.error?.code, "semaphore_timeout");
++  assert.equal(body.error?.type, "rate_limit_error");
++  assert.equal(body.error?.reason, "semaphore_timeout");
++  assert.ok((body.error?.retry_after ?? 0) >= LOCAL_ADMISSION_RETRY_MIN_SECONDS);
++  assert.ok((body.error?.retry_after ?? Infinity) <= LOCAL_ADMISSION_RETRY_MAX_SECONDS);
++  assert.equal(response.headers.get("Retry-After"), String(body.error?.retry_after));
++});
++
++test("queue-full and timeout remain distinguishable", async () => {
++  for (const [code, reason] of [
++    ["SEMAPHORE_TIMEOUT", "semaphore_timeout"],
++    ["SEMAPHORE_QUEUE_FULL", "semaphore_queue_full"],
++  ] as const) {
++    const response = handleNoCredentials(
++      null,
++      "conn-local",
++      "codex",
++      "gpt-6.1-sol",
++      `local ${reason}`,
++      429,
++      [],
++      false,
++      null,
++      "r7-distinguish",
++      { code, type: "account_semaphore_capacity" }
++    );
++    const body = await json(response);
++    assert.equal(body.error?.code, reason);
++    assert.equal(body.error?.reason, reason);
++  }
++});
++
++test("genuine upstream cooldown takes precedence over an earlier local failure", async () => {
++  const response = handleNoCredentials(
++    {
++      allRateLimited: true,
++      retryAfter: new Date(Date.now() + 20_000).toISOString(),
++      retryAfterHuman: "reset after 20s",
++      lastErrorCode: 429,
++      lastError: "upstream quota exceeded",
++    },
++    "conn-upstream",
++    "codex",
++    "gpt-6.1-sol",
++    "local semaphore timeout",
++    429,
++    [],
++    false,
++    null,
++    "r7-mixed",
++    { code: "SEMAPHORE_TIMEOUT", type: "account_semaphore_capacity" }
++  );
++  const body = await json(response);
++
++  assert.equal(response.status, 429);
++  assert.notEqual(body.error?.code, "semaphore_timeout");
++  assert.match(body.error?.message ?? "", /upstream quota exceeded/i);
++  assert.ok(Number(response.headers.get("Retry-After")) >= 1);
++});
++
++test("local congestion cannot shorten the upstream cooldown deadline", async () => {
++  const retryAt = new Date(Date.now() + 25_000).toISOString();
++  const response = handleNoCredentials(
++    {
++      allRateLimited: true,
++      retryAfter: retryAt,
++      retryAfterHuman: "reset after 25s",
++      lastErrorCode: 429,
++      lastError: "provider quota cooldown",
++    },
++    "conn-upstream",
++    "codex",
++    "gpt-6.1-sol",
++    "local semaphore timeout",
++    429,
++    [],
++    false,
++    null,
++    "r7-deadline",
++    { code: "SEMAPHORE_TIMEOUT", type: "account_semaphore_capacity" }
++  );
++  const body = await json(response);
++
++  assert.equal(response.status, 429);
++  assert.equal(body.error?.code, "rate_limited");
++  assert.ok(body.error?.reset_at);
++  assert.ok(Date.parse(body.error.reset_at) >= Date.parse(retryAt) - 1_000);
++  assert.ok(Number(response.headers.get("Retry-After")) >= 20);
++});
++
++test("cooldown metadata without a numeric classification preserves the structured upstream code", async () => {
++  const response = handleNoCredentials(
++    {
++      allRateLimited: true,
++      retryAfter: new Date(Date.now() + 10_000).toISOString(),
++      retryAfterHuman: "reset after 10s",
++    },
++    "conn-upstream",
++    "codex",
++    "gpt-6.1-sol",
++    "temporary overload",
++    503,
++    [],
++    false,
++    null,
++    "r7-cooldown-classification",
++    { code: "server_is_overloaded", type: "server_error" }
++  );
++  const body = await json(response);
++
++  assert.equal(response.status, 503);
++  assert.equal(body.error?.code, "server_is_overloaded");
++  assert.equal(body.error?.type, "server_error");
++  assert.ok((body.error?.retry_after ?? 0) >= 1);
++});
++
++test("unclassified credential cooldowns still expose an explicit service classification", async () => {
++  const response = handleNoCredentials(
++    {
++      allRateLimited: true,
++      retryAfter: new Date(Date.now() + 8_000).toISOString(),
++      retryAfterHuman: "reset after 8s",
++    },
++    "conn-upstream",
++    "codex",
++    "gpt-6.1-sol",
++    null,
++    null,
++    [],
++    false,
++    null,
++    "r7-unclassified-cooldown"
++  );
++  const body = await json(response);
++
++  assert.equal(response.status, 429);
++  assert.equal(body.error?.code, "rate_limited");
++  assert.equal(body.error?.type, "rate_limit_error");
++  assert.ok((body.error?.retry_after ?? 0) >= 1);
++});
++
++test("terminal auth and quota failures keep their original classification", async () => {
++  for (const [status, code] of [
++    [401, "invalid_api_key"],
++    [402, "payment_required"],
++  ] as const) {
++    const response = handleNoCredentials(
++      null,
++      "conn-terminal",
++      "codex",
++      "gpt-6.1-sol",
++      status === 401 ? "authentication failed" : "credits exhausted",
++      status,
++      [],
++      false,
++      null,
++      "r7-terminal"
++    );
++    const body = await json(response);
++    assert.equal(response.status, status);
++    assert.equal(body.error?.code, code);
++    assert.equal(body.error?.retry_after, undefined);
++  }
++});
++
++test("Responses streaming semaphore failures use one terminal response.failed event", async () => {
++  const result = createStreamingErrorResult(
++    429,
++    "local queue timeout",
++    "semaphore_timeout",
++    "rate_limit_error",
++    true,
++    "semaphore_timeout"
++  );
++  const text = await result.response.text();
++  const events = text
++    .split("\n")
++    .filter((line) => line.startsWith("data: "))
++    .map((line) => JSON.parse(line.slice(6)));
++
++  assert.equal(result.response.status, 429);
++  assert.equal(events.length, 1);
++  assert.equal(events[0].type, "response.failed");
++  assert.equal(events[0].response.error.code, "semaphore_timeout");
++  assert.equal(events[0].response.error.reason, "semaphore_timeout");
++  assert.equal(text.includes("[DONE]"), false);
++});
++
++test("legacy Chat Completions streaming errors retain the SSE done marker", async () => {
++  const result = createStreamingErrorResult(
++    429,
++    "local queue full",
++    "semaphore_queue_full",
++    "rate_limit_error",
++    false,
++    "semaphore_queue_full"
++  );
++  const text = await result.response.text();
++  assert.match(text, /\[DONE\]/);
++  assert.doesNotMatch(text, /response\.failed/);
++});
++
++test("only semaphore capacity errors are local admission failures", () => {
++  assert.equal(isSemaphoreCapacityError({ code: "SEMAPHORE_TIMEOUT" }), true);
++  assert.equal(isSemaphoreCapacityError({ code: "SEMAPHORE_QUEUE_FULL" }), true);
++  assert.equal(isSemaphoreCapacityError({ code: "UPSTREAM_QUOTA" }), false);
++});
+diff --git a/tests/unit/codex-capacity-retry-metadata.test.ts b/tests/unit/codex-capacity-retry-metadata.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f245ad71f003ca8bed390f52a762abb33be883b3
+--- /dev/null
++++ b/tests/unit/codex-capacity-retry-metadata.test.ts
+@@ -0,0 +1,292 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++
++import {
++  normalizeStreamFailurePayload,
++  projectStreamFailureEvent,
++  formatTranslatedStreamError,
++  projectCompletedStreamError,
++} from "../../open-sse/utils/streamErrorFormat.ts";
++
++function event(
++  headers: Record<string, string> = {},
++  code = "server_is_overloaded"
++) {
++  return {
++    type: "response.failed",
++    response: {
++      id: "resp_test",
++      status: "failed",
++      error: {
++        code,
++        type: "server_error",
++        message: "Temporary upstream failure",
++        headers,
++      },
++      output: [],
++    },
++  };
++}
++
++test("preserves explicit overload retry advice", () => {
++  const failure = normalizeStreamFailurePayload(
++    event({ "Retry-After": "15" })
++  );
++
++  assert.equal(failure?.code, "server_is_overloaded");
++  assert.deepEqual(failure?.retryHeaders, {
++    "retry-after": "15",
++  });
++});
++
++test("preserves retry advice in client SSE", () => {
++  const wire = formatTranslatedStreamError(
++    event({ "Retry-After": "15" }),
++    "openai-responses"
++  );
++
++  const line = wire.split("\n")
++    .find(line => line.startsWith("data: "));
++
++  assert.ok(line);
++
++  const payload = JSON.parse(line.slice(6));
++
++  assert.equal(
++    payload.response.error.code,
++    "server_is_overloaded"
++  );
++
++  assert.equal(
++    payload.response.error.headers["retry-after"],
++    "15"
++  );
++});
++
++test("same-format projection preserves retry advice", () => {
++  const result = projectStreamFailureEvent(
++    event({ "retry-after": "15" })
++  );
++
++  assert.ok(result);
++
++  const response = result.publicPayload.response as {
++    error: { headers?: Record<string, string> }
++  };
++
++  assert.equal(
++    response.error.headers?.["retry-after"],
++    "15"
++  );
++});
++
++test("does not invent missing retry advice", () => {
++  assert.equal(
++    normalizeStreamFailurePayload(event())?.retryHeaders,
++    undefined
++  );
++});
++
++test("explicit stop instruction suppresses retry advice", () => {
++  const failure = normalizeStreamFailurePayload(event({
++    "Retry-After": "15",
++    "x-retry-metadata": "NO_MORE_RETRY",
++  }));
++
++  assert.equal(failure?.retryHeaders, undefined);
++});
++
++test("rejects malformed retry advice", () => {
++  for (const value of ["invalid", "-1", "1.5", ""]) {
++    assert.equal(
++      normalizeStreamFailurePayload(
++        event({ "Retry-After": value })
++      )?.retryHeaders,
++      undefined
++    );
++  }
++});
++
++test("does not extend policy or quota retry behavior", () => {
++  for (const code of [
++    "policy_capacity_unavailable",
++    "insufficient_quota",
++    "permission_denied",
++  ]) {
++    assert.equal(
++      normalizeStreamFailurePayload(
++        event({ "Retry-After": "15" }, code)
++      )?.retryHeaders,
++      undefined
++    );
++  }
++});
++
++test("preserves overload code in completed stream diagnostics", () => {
++  const failure = normalizeStreamFailurePayload(event());
++
++  assert.equal(
++    projectCompletedStreamError(failure)?.code,
++    "server_is_overloaded"
++  );
++});
++
++import {
++  withEarlyStreamKeepalive,
++  OPENAI_RESPONSES_ERROR_FRAME,
++} from "../../open-sse/utils/earlyStreamKeepalive.ts";
++
++async function simulateSlowOverload(
++  headers: Record<string, string>
++) {
++  let resolve!: (response: Response) => void;
++
++  const pending = new Promise<Response>(r => {
++    resolve = r;
++  });
++
++  const wrapped = await withEarlyStreamKeepalive(
++    pending,
++    {
++      thresholdMs: 1,
++      errorFrame: OPENAI_RESPONSES_ERROR_FRAME,
++    }
++  );
++
++  resolve(Response.json({
++    error: {
++      type: "server_error",
++      code: "server_is_overloaded",
++      message: "Temporary overload",
++    },
++  }, {
++    status: 503,
++    headers,
++  }));
++
++  assert.equal(wrapped.status, 200);
++
++  const text = await wrapped.text();
++
++  const frames = text.split("\n")
++    .filter(line => line.startsWith("data: "))
++    .map(line => JSON.parse(line.slice(6)));
++
++  const failure = frames.find(frame =>
++    frame.error?.code === "server_is_overloaded"
++  );
++
++  assert.ok(failure);
++
++  return failure;
++}
++
++test("keepalive preserves overload retry advice", async () => {
++  const failure = await simulateSlowOverload({
++    "Retry-After": "15",
++  });
++
++  assert.equal(failure.error.headers["retry-after"], "15");
++});
++
++test("keepalive respects explicit stop instruction", async () => {
++  const failure = await simulateSlowOverload({
++    "Retry-After": "15",
++    "x-retry-metadata": "NO_MORE_RETRY",
++  });
++
++  assert.equal(failure.error.headers, undefined);
++  assert.equal(failure.retry_after_seconds, undefined);
++});
++
++test("keepalive does not invent overload retry advice", async () => {
++  const failure = await simulateSlowOverload({});
++
++  assert.equal(failure.error.headers, undefined);
++});
++
++import {
++  createStreamFailureFinalizers,
++  type StreamCompletionPayload,
++} from "../../open-sse/utils/streamFailureFinalization.ts";
++
++for (const emitted of [false, true]) {
++  test(`finalizer preserves overload diagnostics, output=${emitted}`, () => {
++    const completions: StreamCompletionPayload[] = [];
++
++    const { handleStreamFailure } = createStreamFailureFinalizers({
++      isFailureCompletionRecorded: () => false,
++      onStreamComplete: payload => completions.push(payload),
++      persistFailureUsage: () => {},
++      hasEmittedOutput: () => emitted,
++    });
++
++    const failure = normalizeStreamFailurePayload(
++      event({ "Retry-After": "15" })
++    );
++
++    assert.ok(failure);
++    assert.equal(handleStreamFailure(failure), true);
++    assert.equal(completions.length, 1);
++
++    const completion = completions[0];
++    const body = completion.responseBody as any;
++
++    assert.equal(completion.status, 502);
++    assert.equal(completion.errorCode, "server_is_overloaded");
++    assert.equal(body.error.code, "server_is_overloaded");
++    assert.equal(body.error.headers["retry-after"], "15");
++
++    assert.equal(
++      body.diagnostics.failure_finalizer,
++      "streamFailureFinalization"
++    );
++
++    assert.equal(body.diagnostics.output_emitted, emitted);
++    assert.equal(body.diagnostics.retry_advice_present, true);
++  });
++}
++
++test("finalizer never invents missing retry instructions", () => {
++  const completions: StreamCompletionPayload[] = [];
++
++  const { handleStreamFailure } = createStreamFailureFinalizers({
++    isFailureCompletionRecorded: () => false,
++    onStreamComplete: payload => completions.push(payload),
++    persistFailureUsage: () => {},
++  });
++
++  const failure = normalizeStreamFailurePayload(event());
++  assert.ok(failure);
++
++  handleStreamFailure(failure);
++
++  const body = completions[0].responseBody as any;
++
++  assert.equal(body.error.headers, undefined);
++  assert.equal(body.diagnostics.retry_advice_present, false);
++});
++
++test("finalizer preserves non-overload error behavior", () => {
++  const completions: StreamCompletionPayload[] = [];
++
++  const { handleStreamFailure } = createStreamFailureFinalizers({
++    isFailureCompletionRecorded: () => false,
++    onStreamComplete: payload => completions.push(payload),
++    persistFailureUsage: () => {},
++  });
++
++  handleStreamFailure({
++    status: 429,
++    message: "Quota exceeded",
++    code: "usage_limit_reached",
++    type: "rate_limit_error",
++  });
++
++  const body = completions[0].responseBody as any;
++
++  assert.equal(completions[0].status, 429);
++  assert.equal(body.error.code, "usage_limit_reached");
++  assert.equal(body.error.headers, undefined);
++  assert.equal(body.diagnostics, undefined);
++});
+diff --git a/tests/unit/codex-local-admission-r8a.test.ts b/tests/unit/codex-local-admission-r8a.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fab5d37fee0fabf70eb1e3bd936f78fb2f8f088
+--- /dev/null
++++ b/tests/unit/codex-local-admission-r8a.test.ts
+@@ -0,0 +1,158 @@
++import { afterEach, test } from "node:test";
++import assert from "node:assert/strict";
++import {
++  acquire,
++  buildAccountSemaphoreKey,
++  getStats,
++  resetAll,
++  type AccountSemaphoreStatsEntry,
++} from "../../open-sse/services/accountSemaphore.ts";
++import {
++  getOAuthRequestCounts,
++  reserveOAuthSession,
++  _clearOAuthSessionOccupancyForTest,
++} from "../../open-sse/services/oauthSessionOccupancy.ts";
++import { narrowByLocalAdmissionPressure } from "../../open-sse/services/localAdmissionPressure.ts";
++
++const provider = "codex";
++const now = 1_000_000;
++const key = (accountKey: string) => buildAccountSemaphoreKey({ provider, accountKey });
++const candidates = ["a", "b", "c"].map((id) => ({ id, maxConcurrent: 4 }));
++const entry = (running: number, queued: number, maxConcurrency = 4): AccountSemaphoreStatsEntry => ({
++  running,
++  queued,
++  maxConcurrency,
++  blockedUntil: null,
++});
++const pressure = (
++  stats: Record<string, AccountSemaphoreStatsEntry>,
++  outstanding = new Map<string, number>()
++) => narrowByLocalAdmissionPressure(provider, candidates, stats, outstanding, now);
++
++afterEach(() => {
++  resetAll();
++  _clearOAuthSessionOccupancyForTest();
++});
++
++test("incident snapshot: all accounts full, prefers the shortest existing queue", () => {
++  const stats = { [key("a")]: entry(4, 21), [key("b")]: entry(4, 1), [key("c")]: entry(4, 0) };
++  assert.deepEqual(pressure(stats), new Set(["c"]));
++});
++
++test("does not double-count active and pending occupancy", () => {
++  const stats = { [key("a")]: entry(4, 2), [key("b")]: entry(4, 3), [key("c")]: entry(4, 4) };
++  assert.deepEqual(pressure(stats, new Map([["a", 6]])), new Set(["a"]));
++});
++
++test("returns only already eligible candidates even if other gates are idle", () => {
++  const stats = { [key("a")]: entry(4, 3), [key("b")]: entry(4, 1), [key("c")]: entry(0, 0) };
++  assert.deepEqual(
++    narrowByLocalAdmissionPressure(provider, candidates.slice(0, 2), stats, new Map(), now),
++    new Set(["b"])
++  );
++});
++
++test("equal pressure preserves existing ordering and normalizes different caps", () => {
++  assert.equal(pressure({}), null);
++  const pool = [{ id: "a", maxConcurrent: 2 }, { id: "b", maxConcurrent: 4 }];
++  const stats = { [key("a")]: entry(2, 1, 2), [key("b")]: entry(4, 2, 4) };
++  assert.equal(narrowByLocalAdmissionPressure(provider, pool, stats, new Map(), now), null);
++});
++
++test("disabled cases retain legacy selection", () => {
++  assert.equal(narrowByLocalAdmissionPressure("other", candidates, {}, new Map()), null);
++  assert.equal(narrowByLocalAdmissionPressure(provider, candidates.slice(0, 1), {}, new Map()), null);
++  for (const special of [
++    { id: "a", maxConcurrent: null },
++    { id: "a", maxConcurrent: 0 },
++    { id: "a", maxConcurrent: 4, rateLimitMaxConcurrent: 3 },
++    { id: "a", maxConcurrent: 4, modelConcurrency: { model: 2 } },
++  ]) {
++    assert.equal(
++      narrowByLocalAdmissionPressure(provider, [special, candidates[1]], {}, new Map()),
++      null
++    );
++  }
++});
++
++test("does not reinterpret active blocked gates or mismatched caps", () => {
++  assert.equal(pressure({ [key("a")]: { ...entry(4, 0), blockedUntil: new Date(now + 1000).toISOString() } }), null);
++  assert.equal(pressure({ [key("a")]: entry(2, 0, 2) }), null);
++});
++
++test("existing OAuth reservation counts include multiple requests from a single session", () => {
++  const release1 = reserveOAuthSession("a", "same", 1000, now);
++  const release2 = reserveOAuthSession("a", "same", 1000, now);
++  assert.equal(getOAuthRequestCounts(now).get("a"), 2);
++  release1();
++  release1();
++  assert.equal(getOAuthRequestCounts(now).get("a"), 1);
++  release2();
++  assert.equal(getOAuthRequestCounts(now).has("a"), false);
++  reserveOAuthSession("b", "other", 10, now);
++  assert.equal(getOAuthRequestCounts(now + 11).has("b"), false);
++});
++
++test("24 serialized choices before admission spread across three equally capped candidates", () => {
++  const releases: Array<() => void> = [];
++  for (let i = 0; i < 24; i++) {
++    const chosen = pressure({}, getOAuthRequestCounts(now));
++    const candidate = candidates.find((c) => !chosen || chosen.has(c.id))!;
++    releases.push(reserveOAuthSession(candidate.id, "same-session", 1000, now));
++  }
++  assert.deepEqual(Object.fromEntries(getOAuthRequestCounts(now)), { a: 8, b: 8, c: 8 });
++  releases.forEach((release) => release());
++  assert.equal(getOAuthRequestCounts(now).size, 0);
++});
++
++test("real account semaphore queue remains bounded by its original cap; cancellation cleans queued waiters", async () => {
++  const active: Array<() => void> = [];
++  const controller = new AbortController();
++  const waiting: Promise<(() => void) | Error>[] = [];
++  try {
++    for (const c of candidates) {
++      for (let i = 0; i < 4; i++) {
++        active.push(await acquire(key(c.id), { maxConcurrency: 4 }));
++      }
++    }
++    for (const [id, count] of [["a", 21], ["b", 1]] as const) {
++      for (let i = 0; i < count; i++) {
++        waiting.push(acquire(key(id), {
++          maxConcurrency: 4,
++          maxQueueSize: 0,
++          timeoutMs: 30000,
++          signal: controller.signal,
++        }).catch((e: Error) => e));
++      }
++    }
++    const before = getStats();
++    assert.deepEqual(pressure(before), new Set(["c"]));
++    assert.deepEqual(getStats(), before);
++    // Simulate eight subsequent serialized selections and actual admissions.
++    for (let i = 0; i < 8; i++) {
++      const chosen = pressure(getStats());
++      const c = candidates.find((candidate) => !chosen || chosen.has(candidate.id))!;
++      waiting.push(acquire(key(c.id), {
++        maxConcurrency: 4,
++        maxQueueSize: 0,
++        timeoutMs: 30000,
++        signal: controller.signal,
++      }).catch((e: Error) => e));
++    }
++    const after = getStats();
++    assert.equal(after[key("a")].queued, 21);
++    assert.equal(after[key("b")].queued, 5);
++    assert.equal(after[key("c")].queued, 4);
++    for (const c of candidates) assert.equal(after[key(c.id)].running, 4);
++  } finally {
++    controller.abort();
++    for (const result of await Promise.all(waiting)) {
++      if (typeof result === "function") result();
++    }
++    active.forEach((release) => release());
++  }
++  for (const gate of Object.values(getStats())) {
++    assert.equal(gate.running, 0);
++    assert.equal(gate.queued, 0);
++  }
++});
+diff --git a/tests/unit/codex-overload-success-guard.test.ts b/tests/unit/codex-overload-success-guard.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..051d7d32d3fcb260f0a0c321cf62782bf0979985
+--- /dev/null
++++ b/tests/unit/codex-overload-success-guard.test.ts
+@@ -0,0 +1,88 @@
++import { afterEach, test } from "node:test";
++import assert from "node:assert/strict";
++import {
++  clearAllModelLockouts,
++  clearModelLock,
++  clearModelLockAfterSuccess,
++  getAllModelLockouts,
++  isModelLocked,
++  lockExactModel,
++  lockModel,
++} from "../../open-sse/services/accountFallback.ts";
++
++const provider = "codex";
++const account = "account-a";
++const model = "gpt-6.1-sol";
++const overload = "server_is_overloaded";
++
++const lock = () => lockExactModel(provider, account, model, overload, 375_000);
++const deadline = () => getAllModelLockouts().find((entry) =>
++  entry.provider === provider && entry.connectionId === account &&
++  entry.model === model && entry.reason === overload
++)?.until;
++
++afterEach(() => clearAllModelLockouts());
++
++test("an in-flight success cannot erase or shorten an active exact overload cooldown", () => {
++  lock();
++  const before = deadline();
++  assert.ok(before);
++  for (let i = 0; i < 3; i++) {
++    assert.equal(clearModelLockAfterSuccess(provider, account, model), false);
++    assert.equal(isModelLocked(provider, account, model), true);
++    assert.equal(deadline(), before);
++  }
++});
++
++test("the canonical Codex alias shares the protected lock", () => {
++  lock();
++  assert.equal(clearModelLockAfterSuccess("cx", account, model.toUpperCase()), false);
++  assert.ok(isModelLocked(provider, account, model));
++});
++
++test("a longer quota-family lock does not hide the exact overload guard", () => {
++  lock();
++  lockModel(provider, account, model, "rate_limited", 600_000);
++  const before = deadline();
++  assert.ok(before);
++  assert.equal(clearModelLockAfterSuccess(provider, account, model), false);
++  assert.equal(deadline(), before);
++  assert.equal(getAllModelLockouts().length, 2);
++});
++
++test("another model or account remains independent", () => {
++  lock();
++  lockExactModel(provider, account, "gpt-6.2-sol", "server_error", 60_000);
++  lockExactModel(provider, "account-b", model, "server_error", 60_000);
++  assert.equal(clearModelLockAfterSuccess(provider, account, "gpt-6.2-sol"), true);
++  assert.equal(clearModelLockAfterSuccess(provider, "account-b", model), true);
++  assert.ok(isModelLocked(provider, account, model));
++  assert.equal(isModelLocked(provider, account, "gpt-6.2-sol"), false);
++  assert.equal(isModelLocked(provider, "account-b", model), false);
++});
++
++test("an expired overload lock can be cleared normally", () => {
++  lockExactModel(provider, account, model, overload, -1_000);
++  assert.equal(clearModelLockAfterSuccess(provider, account, model), true);
++  assert.equal(isModelLocked(provider, account, model), false);
++});
++
++test("other Codex reasons and other providers keep existing success behavior", () => {
++  lockExactModel(provider, account, model, "server_error", 60_000);
++  lockExactModel("openai", account, model, overload, 60_000);
++  assert.equal(clearModelLockAfterSuccess(provider, account, model), true);
++  assert.equal(clearModelLockAfterSuccess("openai", account, model), true);
++  assert.equal(isModelLocked(provider, account, model), false);
++  assert.equal(isModelLocked("openai", account, model), false);
++});
++
++test("explicit lock clearing retains its existing behavior", () => {
++  lock();
++  assert.equal(clearModelLock(provider, account, model), true);
++  assert.equal(isModelLocked(provider, account, model), false);
++});
++
++test("missing models and missing locks are harmless", () => {
++  assert.equal(clearModelLockAfterSuccess(provider, account, undefined), false);
++  assert.equal(clearModelLockAfterSuccess(provider, account, model), false);
++});
+diff --git a/tests/unit/codex-r9-trace.test.ts b/tests/unit/codex-r9-trace.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..01182947f174f5a6c9c1b92258c95f518daa9845
+--- /dev/null
++++ b/tests/unit/codex-r9-trace.test.ts
+@@ -0,0 +1,176 @@
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import {
++  activateR9Codex, bindR9Correlation, captureR9, markR9,
++  newR9Execution, runWithR9Execution, runWithR9Request,
++} from "../../open-sse/utils/codexR9Trace.ts";
++import { observeProviderHttpSend } from "../../open-sse/utils/providerHttpAttempts.ts";
++import { createStreamTiming } from "../../open-sse/utils/streamTiming.ts";
++
++const key = "test-key-id";
++const id = "11111111-1111-4111-8111-111111111111";
++const sibling = "22222222-2222-4222-8222-222222222222";
++const account = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
++const metadata = { provider: "codex", model: "gpt-5.6-sol", connectionId: account, endpoint: "unknown" as const };
++
++type Event = Record<string, unknown>;
++async function collect(fn: () => Promise<unknown>, enabled = true): Promise<Event[]> {
++  const oldFlag = process.env.OMNIROUTE_R9_TRACE;
++  const oldKey = process.env.OMNIROUTE_R9_TRACE_API_KEY_ID;
++  const original = console.info;
++  const events: Event[] = [];
++  process.env.OMNIROUTE_R9_TRACE = enabled ? "1" : "0";
++  process.env.OMNIROUTE_R9_TRACE_API_KEY_ID = key;
++  console.info = (message: unknown) => {
++    if (typeof message === "string" && message.startsWith("[R9] ")) events.push(JSON.parse(message.slice(5)));
++  };
++  try { await fn(); } finally {
++    console.info = original;
++    if (oldFlag === undefined) delete process.env.OMNIROUTE_R9_TRACE;
++    else process.env.OMNIROUTE_R9_TRACE = oldFlag;
++    if (oldKey === undefined) delete process.env.OMNIROUTE_R9_TRACE_API_KEY_ID;
++    else process.env.OMNIROUTE_R9_TRACE_API_KEY_ID = oldKey;
++  }
++  return events;
++}
++function request(fn: () => Promise<Response>, correlation = id, keyId = key, provider = "codex") {
++  return runWithR9Request(async () => {
++    bindR9Correlation(correlation);
++    activateR9Codex(provider, keyId, "gpt-5.6-sol");
++    return fn();
++  });
++}
++
++test("disabled tracing returns the exact promise and does not emit", async () => {
++  const response = new Response("ok");
++  const original = Promise.resolve(response);
++  const events = await collect(async () => {
++    assert.equal(runWithR9Request(() => original), original);
++    assert.equal(await request(async () => response), response);
++  }, false);
++  assert.deepEqual(events, []);
++});
++
++test("wrong key and non-Codex requests remain silent", async () => {
++  const events = await collect(async () => {
++    await request(async () => new Response(), id, "other-key");
++    await request(async () => new Response(), id, key, "other-provider");
++  });
++  assert.deepEqual(events, []);
++});
++
++test("parallel requests and execution ordinals stay isolated", async () => {
++  const events = await collect(async () => {
++    await Promise.all([id, sibling].map((correlation) => request(async () => {
++      const scope = newR9Execution("codex", metadata.model, account);
++      assert.ok(scope);
++      await runWithR9Execution(scope, async () => {
++        await Promise.resolve();
++        markR9(captureR9("codex"), "test_execution");
++      });
++      return new Response();
++    }, correlation)));
++  });
++  for (const correlation of [id, sibling]) {
++    const own = events.filter((e) => e.correlation_id === correlation);
++    assert.deepEqual(own.map((e) => e.seq), [1, 2, 3, 4]);
++    assert.equal(own[2].execution, 1);
++    assert.equal(own[2].account, account.slice(0, 8));
++    assert.equal(own.at(-1)?.stage, "handler_response_returned");
++  }
++});
++
++test("HTTP observer preserves exact response and body and correlates send/header", async () => {
++  const response = new Response("test SSE", { status: 200 });
++  let calls = 0;
++  const events = await collect(async () => {
++    await request(async () => {
++      const scope = newR9Execution("codex", metadata.model, account);
++      const result = await runWithR9Execution(scope, () => observeProviderHttpSend(metadata, async () => { calls++; return response; }));
++      assert.equal(result, response);
++      assert.equal(result.bodyUsed, false);
++      assert.equal(await result.text(), "test SSE");
++      return new Response();
++    });
++  });
++  assert.equal(calls, 1);
++  const start = events.find((e) => e.stage === "upstream_http_send");
++  const end = events.find((e) => e.stage === "upstream_http_headers");
++  assert.equal(start?.http_send, 1);
++  assert.equal(end?.http_send, 1);
++  assert.equal(end?.status, 200);
++  assert.equal(end?.execution, 1);
++});
++
++test("transport rejection is unchanged and private messages are not logged", async () => {
++  const failure = Object.assign(new Error("SECRET_PRIVATE_PAYLOAD"), { code: "ECONNRESET" });
++  const events = await collect(async () => {
++    await assert.rejects(request(async () => {
++      await observeProviderHttpSend(metadata, async () => { throw failure; });
++      return new Response();
++    }), (error) => error === failure);
++  });
++  assert.equal(events.find((e) => e.stage === "upstream_http_transport_error")?.code, "econnreset");
++  assert.equal(events.at(-1)?.stage, "handler_threw");
++  assert.ok(!JSON.stringify(events).includes("SECRET_PRIVATE_PAYLOAD"));
++});
++
++test("metadata whitelist masks unknown identifiers and bounds candidate detail", async () => {
++  const events = await collect(async () => {
++    await request(async () => {
++      markR9(captureR9(), "test_privacy", {
++        account: "SECRET_ACCOUNT", model: "SECRET_MODEL", code: "SECRET_CODE",
++        type: "server_error", outputEmitted: false, durationMs: 0,
++        candidates: Array.from({ length: 100 }, () => [account, "SECRET_REASON"] as const),
++      });
++      return new Response();
++    }, "SECRET_CORRELATION");
++  });
++  const event = events.find((e) => e.stage === "test_privacy")!;
++  assert.ok(!JSON.stringify(events).includes("SECRET"));
++  assert.equal(event.code, "other");
++  assert.equal(event.type, "server_error");
++  assert.equal(event.output_emitted, false);
++  assert.equal(event.duration_ms, 0);
++  assert.equal((event.candidates as unknown[]).length, 24);
++});
++
++test("stream timing callback stays associated outside original ALS scope and marks only once", async () => {
++  const events = await collect(async () => {
++    let timing: ReturnType<typeof createStreamTiming> | undefined;
++    await request(async () => {
++      timing = createStreamTiming({ r9: captureR9("codex") });
++      return new Response();
++    });
++    assert.ok(timing);
++    for (let i = 0; i < 50; i++) {
++      timing.markByte(); timing.markForward(); timing.markOutput();
++    }
++  });
++  for (const stage of ["sse_transform_first_bytes", "sse_first_chunk_enqueued", "sse_first_output_enqueued"]) {
++    const matching = events.filter((e) => e.stage === stage);
++    assert.equal(matching.length, 1);
++    assert.equal(matching[0].correlation_id, id);
++  }
++});
++
++test("trace cap prevents unbounded log growth", async () => {
++  const events = await collect(async () => {
++    await request(async () => {
++      for (let i = 0; i < 300; i++) markR9(captureR9(), "test_repeat");
++      return new Response();
++    });
++  });
++  assert.equal(events.length, 96);
++  assert.equal(events.at(-1)?.stage, "trace_truncated");
++});
++
++test("throwing log sink cannot alter request success or failure", async () => {
++  await collect(async () => {
++    console.info = () => { throw new Error("logger failure"); };
++    const response = new Response("ok");
++    assert.equal(await request(async () => response), response);
++    const error = new Error("original error");
++    await assert.rejects(request(async () => { throw error; }), (e) => e === error);
++  });
++});
+diff --git a/tests/unit/codex-semaphore-sse-r5.test.ts b/tests/unit/codex-semaphore-sse-r5.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3290d05a1d4c0d23e052cc7d436f0070f1ce67be
+--- /dev/null
++++ b/tests/unit/codex-semaphore-sse-r5.test.ts
+@@ -0,0 +1,90 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++
++import {
++  createStreamingErrorResult,
++} from "../../open-sse/handlers/chatCore/streamErrorResult.ts";
++
++import {
++  withEarlyStreamKeepalive,
++  OPENAI_RESPONSES_ERROR_FRAME,
++} from "../../open-sse/utils/earlyStreamKeepalive.ts";
++
++for (const code of [
++  "SEMAPHORE_TIMEOUT",
++  "SEMAPHORE_QUEUE_FULL",
++]) {
++  test(`${code} produces a Responses terminal failure`, async () => {
++    const result = createStreamingErrorResult(
++      429,
++      "Local concurrency queue unavailable",
++      code,
++      undefined,
++      true
++    );
++
++    assert.equal(result.success, false);
++    assert.equal(result.response.status, 429);
++
++    const body = await result.response.text();
++    const event = JSON.parse(body.trim().slice(6));
++
++    assert.equal(event.type, "response.failed");
++    assert.equal(event.response.status, "failed");
++    assert.ok(event.response.error.message);
++    assert.doesNotMatch(body, /\[DONE\]/);
++    assert.doesNotMatch(body, /response\.completed/);
++  });
++}
++
++test("terminal failure survives early keepalive", async () => {
++  let resolve!: (r: Response) => void;
++
++  const pending = new Promise<Response>(r => {
++    resolve = r;
++  });
++
++  const wrapped = await withEarlyStreamKeepalive(
++    pending,
++    {
++      thresholdMs: 1,
++      errorFrame: OPENAI_RESPONSES_ERROR_FRAME,
++    }
++  );
++
++  resolve(createStreamingErrorResult(
++    429,
++    "Local concurrency queue unavailable",
++    "SEMAPHORE_TIMEOUT",
++    undefined,
++    true
++  ).response);
++
++  assert.equal(wrapped.status, 200);
++
++  const text = await wrapped.text();
++
++  const events = text.split("\n")
++    .filter(line => line.startsWith("data: "))
++    .map(line => JSON.parse(line.slice(6)));
++
++  const failures = events.filter(
++    e => e.type === "response.failed"
++  );
++
++  assert.equal(failures.length, 1);
++  assert.equal(failures[0].response.status, "failed");
++});
++
++test("legacy Chat Completions format is unchanged", async () => {
++  const result = createStreamingErrorResult(
++    429,
++    "Local concurrency queue unavailable",
++    "SEMAPHORE_TIMEOUT"
++  );
++
++  const body = await result.response.text();
++
++  assert.match(body, /\[DONE\]/);
++  assert.doesNotMatch(body, /response\.failed/);
++});
