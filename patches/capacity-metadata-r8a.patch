@@ -912,7 +912,7 @@ index 8b48d551a98e7fa6f076422fa36ea5bfb008b9ac..36fef62ad3db0dddc76ed366f0c7c7d5
 +  });
  }
 diff --git a/src/sse/services/auth.ts b/src/sse/services/auth.ts
-index ee6ea15091f5810edfc0df087a18fff448a2c8d2..af9c5f3f20f31a3e28d1830ca8e05918b9245e3a 100644
+index ee6ea15091f5810edfc0df087a18fff448a2c8d2..a923e1b1e3bbe10619b76190f1d0634b737c80d0 100644
 --- a/src/sse/services/auth.ts
 +++ b/src/sse/services/auth.ts
 @@ -241,8 +241,12 @@ import { isRequestScopedServerFailure } from "./syntheticEmptyStream.ts";
@@ -928,7 +928,7 @@ index ee6ea15091f5810edfc0df087a18fff448a2c8d2..af9c5f3f20f31a3e28d1830ca8e05918
  import {
    logCredentialPoolState,
    formatConnectionPrefixesForLog,
-@@ -1992,7 +1996,55 @@ export async function getProviderCredentials(
+@@ -1992,7 +1996,56 @@ export async function getProviderCredentials(
  
      // A pin, lease or key preference above keeps its account whatever the load (prompt cache).
      // Global routing below skips accounts already at their concurrency cap.
@@ -955,6 +955,7 @@ index ee6ea15091f5810edfc0df087a18fff448a2c8d2..af9c5f3f20f31a3e28d1830ca8e05918
 +      Boolean(options.sessionKey) &&
 +      Boolean(requestedModel) &&
 +      allOrderedConnections.length > 1 &&
++      typeof strategy === "string" &&
 +      ["fill-first", "priority", "round-robin", "p2c", "least-used"].includes(strategy) &&
 +      allOrderedConnections.every(
 +        (candidate) =>
@@ -985,7 +986,7 @@ index ee6ea15091f5810edfc0df087a18fff448a2c8d2..af9c5f3f20f31a3e28d1830ca8e05918
  
      if (connection) {
        // Active lease, API-key preference, or session affinity selected before global routing.
-@@ -2252,7 +2304,7 @@ export async function getProviderCredentials(
+@@ -2252,7 +2305,7 @@ export async function getProviderCredentials(
        );
      }
  
@@ -994,7 +995,7 @@ index ee6ea15091f5810edfc0df087a18fff448a2c8d2..af9c5f3f20f31a3e28d1830ca8e05918
        exclusiveLease,
        ...probeStamp,
        routingLease: reserved.lease,
-@@ -2260,6 +2312,10 @@ export async function getProviderCredentials(
+@@ -2260,6 +2313,10 @@ export async function getProviderCredentials(
        selectedByApiKeyPreference,
        preferredFallbackAvailable,
      });
